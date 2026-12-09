@@ -7,7 +7,8 @@
 //! in fixed blocks, woken by the master device's event or a timer, and every device ring is
 //! drift-corrected (sinc resampler + PI controller on timestamped fill estimates). With the
 //! `driver` feature, the driver's virtual endpoints join in through shared `sb-ring`s
-//! (`backend::driver`; a user-mode `FakeDriver` stands in until the real driver, D6).
+//! (`backend::driver`: the real driver's IOCTLs in `backend::driver_ioctl`, or the user-mode
+//! `FakeDriver`).
 //! Clips load from paths, decode to 48 kHz (`clips`), stream when long, and play on
 //! triggers with fades and polyphony (`nodes::clip`); `ClipEnded` comes back as an event.
 

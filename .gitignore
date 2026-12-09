@@ -1,3 +1,4 @@
 /target/
 tools/vm/.state/
 /.cargo/
+/crates/sb-driver/target/

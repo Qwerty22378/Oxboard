@@ -1,0 +1,4 @@
+ [build] 
+ rustflags = ["-C", "target-feature=+crt-static"]
+# No target-dir: the target must stay beside this crate's Cargo.lock (wdk-build finds the
+# driver's manifest by walking up from OUT_DIR to the first Cargo.lock).

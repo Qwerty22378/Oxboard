@@ -1,0 +1,9 @@
+{
+  "cargo": {
+    "target": "x86_64-pc-windows-msvc",
+    "buildScripts": {
+      "overrideCommand": ["python3", "-I", "../../tools/vm/ra-build-scripts.py", "--target", "x86_64-pc-windows-msvc"]
+    }
+  },
+  "checkOnSave": false
+}

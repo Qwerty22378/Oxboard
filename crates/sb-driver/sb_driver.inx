@@ -1,0 +1,182 @@
+;
+; sb_driver.inx
+;
+; Soundboard virtual audio device (ACX on KMDF), root-enumerated.
+; Structure follows the ACX AudioCodec sample INF. cargo make runs stampinf
+; on this file, which fills in DriverVer, $ARCH$ and $KMDFVERSION$.
+;
+; Four models:
+; - Root\SoundboardVirtualAudio: the root device, created by devgen. Runs the
+;   driver (KMDF service). Has no audio interfaces of its own.
+; - Soundboard\Speaker, Soundboard\Mic, Soundboard\Cable: the endpoints the driver
+;   creates at runtime as raw PDO children of the root (endpoint.rs EndpointKind).
+;   A speaker has a render circuit, a mic a capture circuit, a cable both.
+;   Null service: our driver already runs them. The models exist so Windows
+;   installs each child into MEDIA (which puts ksthunk in its stack) and gives
+;   its KS interfaces the properties the audio endpoint builder needs. Without
+;   them a child runs but never becomes an endpoint.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = sb_driver.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+sb_driver.sys = 1,,
+
+;-------------------------------------------------------------------------------
+; Models
+;-------------------------------------------------------------------------------
+
+[Manufacturer]
+%ManufacturerName% = Soundboard, NT$ARCH$.10.0...22621
+
+[Soundboard.NT$ARCH$.10.0...22621]
+%SoundboardVad.DeviceDesc%     = SoundboardVad_Install,     Root\SoundboardVirtualAudio
+%SoundboardSpeaker.DeviceDesc% = SoundboardSpeaker_Install, Soundboard\Speaker
+%SoundboardMic.DeviceDesc%     = SoundboardMic_Install,     Soundboard\Mic
+%SoundboardCable.DeviceDesc%   = SoundboardCable_Install,   Soundboard\Cable
+
+;-------------------------------------------------------------------------------
+; Install
+;-------------------------------------------------------------------------------
+
+[SoundboardVad_Install.NT]
+CopyFiles = SoundboardVad_CopyFiles
+
+[SoundboardVad_CopyFiles]
+sb_driver.sys
+
+[SoundboardVad_Install.NT.Services]
+AddService = SoundboardVad, %SPSVCINST_ASSOCSERVICE%, SoundboardVad_Service
+
+[SoundboardVad_Service]
+DisplayName   = %SoundboardVad.SvcDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\sb_driver.sys
+
+;-------------------------------------------------------------------------------
+; WDF
+;-------------------------------------------------------------------------------
+
+[SoundboardVad_Install.NT.Wdf]
+KmdfService = SoundboardVad, SoundboardVad_WdfSection
+
+[SoundboardVad_WdfSection]
+KmdfLibraryVersion = $KMDFVERSION$
+
+;-------------------------------------------------------------------------------
+; Speaker child (Soundboard\Speaker, see endpoint.rs EndpointKind::device_id)
+;-------------------------------------------------------------------------------
+
+[SoundboardSpeaker_Install.NT]
+; Nothing to copy: the driver is already loaded for the root device.
+
+[SoundboardSpeaker_Install.NT.Services]
+; Null service: the child is a raw PDO, run by the root's driver.
+AddService = , %SPSVCINST_ASSOCSERVICE%
+
+[SoundboardSpeaker_Install.NT.Interfaces]
+; The reference string (KSNAME_Speaker) must equal the render circuit's name
+; (circuit.rs SPEAKER_CIRCUIT_NAME), or the interfaces get none of this.
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Speaker%, Speaker.I
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_Speaker%, Speaker.I
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_Speaker%, Speaker.I
+
+[Speaker.I]
+AddReg = Speaker.I.AddReg
+
+[Speaker.I.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Speaker.szPname%
+; Pull mode (event-driven): what the ACX AudioCodec sample opts into.
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+;-------------------------------------------------------------------------------
+; Mic child (Soundboard\Mic): one capture circuit
+;-------------------------------------------------------------------------------
+
+[SoundboardMic_Install.NT]
+
+[SoundboardMic_Install.NT.Services]
+AddService = , %SPSVCINST_ASSOCSERVICE%
+
+[SoundboardMic_Install.NT.Interfaces]
+; KSNAME_Microphone must equal circuit.rs MIC_CIRCUIT_NAME.
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Microphone%, Microphone.I
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_Microphone%, Microphone.I
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_Microphone%, Microphone.I
+
+[Microphone.I]
+AddReg = Microphone.I.AddReg
+
+[Microphone.I.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Microphone.szPname%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+;-------------------------------------------------------------------------------
+; Cable child (Soundboard\Cable): both circuits on one child, so both sets of
+; interfaces. Its two endpoints share the child's name, told apart by flow.
+;-------------------------------------------------------------------------------
+
+[SoundboardCable_Install.NT]
+
+[SoundboardCable_Install.NT.Services]
+AddService = , %SPSVCINST_ASSOCSERVICE%
+
+[SoundboardCable_Install.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Speaker%,    Speaker.I
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_Speaker%,    Speaker.I
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_Speaker%,    Speaker.I
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Microphone%, Microphone.I
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_Microphone%, Microphone.I
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_Microphone%, Microphone.I
+
+;-------------------------------------------------------------------------------
+; Strings
+;-------------------------------------------------------------------------------
+
+[Strings]
+; Non-localizable
+SPSVCINST_ASSOCSERVICE    = 0x00000002
+KSNAME_Speaker            = "Speaker0"
+KSNAME_Microphone         = "Microphone0"
+
+Proxy.CLSID               = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO          = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER         = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE        = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME       = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSNODETYPE_ANY            = "{00000000-0000-0000-0000-000000000000}"
+
+PKEY_AudioEndpoint_Association               = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
+PKEY_AudioEndpoint_Supports_EventDriven_Mode = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},7"
+
+; Localizable
+ProviderName              = "Soundboard"
+ManufacturerName          = "Soundboard"
+DiskName                  = "Soundboard Virtual Audio Installation Disk"
+SoundboardVad.DeviceDesc  = "Soundboard Virtual Audio Device"
+SoundboardVad.SvcDesc     = "Soundboard Virtual Audio Driver"
+; Shown until the driver sets the child's FriendlyName (that one wins).
+SoundboardSpeaker.DeviceDesc = "Soundboard Speaker"
+Speaker.szPname           = "Soundboard Speaker"
+SoundboardMic.DeviceDesc  = "Soundboard Mic"
+SoundboardCable.DeviceDesc = "Soundboard Cable"
+Microphone.szPname        = "Soundboard Mic"

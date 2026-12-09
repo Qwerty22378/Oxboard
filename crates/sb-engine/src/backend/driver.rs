@@ -2,8 +2,8 @@
 //! microphones (what apps capture), connected to the engine through shared rings (`sb-ring`).
 //!
 //! For each virtual endpoint the engine allocates a [`SharedRing`] and hands it to the
-//! driver through a [`DriverLink`] (the real link is IOCTLs, milestone D6; [`FakeDriver`]
-//! plays the driver in user mode). The driver's timer produces into or consumes from that
+//! driver through a [`DriverLink`]: the real driver's IOCTLs (`backend::driver_ioctl`,
+//! Windows), or [`FakeDriver`], which plays the driver in user mode. The driver's timer produces into or consumes from that
 //! ring and signals a [`Wake`] each tick. A **pump** thread woken by it moves audio between
 //! the shared ring and an ordinary engine ring, stamping it like a WASAPI device thread does,
 //! so the mix side treats a virtual endpoint exactly like a device: same priming, same drift
@@ -83,6 +83,11 @@ pub trait Wake: Send + Sync {
     /// Block until signalled or `timeout`; `true` if signalled.
     fn wait(&self, timeout: Duration) -> bool;
     fn signal(&self);
+    /// The Windows event `HANDLE` behind this wake, for a link that hands it to the real
+    /// driver. `None` for user-mode wakes.
+    fn raw_event(&self) -> Option<isize> {
+        None
+    }
 }
 
 /// A user-mode [`Wake`] (the real driver will signal a Windows event instead).
@@ -115,9 +120,14 @@ pub struct VirtualInfo {
     pub period_frames: usize,
 }
 
-/// The data-plane link to the driver: hand a ring and a wake-up to an endpoint, take them back.
-/// The driver refuses endpoints the controller hasn't enabled; the engine just reports that.
+/// The data-plane link to the driver: hand a ring and a wake-up to one half of an endpoint
+/// (`direction`: a cable has both halves under one ID), take them back. The driver refuses
+/// endpoints the controller hasn't created; the engine just reports that.
 pub trait DriverLink: Send {
+    /// A wake this link can hand to its driver (the real driver signals a Windows event).
+    fn new_wake(&self) -> Result<Arc<dyn Wake>, String> {
+        Ok(Arc::new(StdWake::default()))
+    }
     fn attach(
         &mut self,
         endpoint: u32,
@@ -125,10 +135,14 @@ pub trait DriverLink: Send {
         ring: Arc<SharedRing>,
         wake: Arc<dyn Wake>,
     ) -> Result<VirtualInfo, String>;
-    fn detach(&mut self, endpoint: u32);
+    /// Returns once the driver has let go of the ring.
+    fn detach(&mut self, endpoint: u32, direction: Direction);
 }
 
 impl<L: DriverLink + ?Sized> DriverLink for Box<L> {
+    fn new_wake(&self) -> Result<Arc<dyn Wake>, String> {
+        (**self).new_wake()
+    }
     fn attach(
         &mut self,
         endpoint: u32,
@@ -138,8 +152,8 @@ impl<L: DriverLink + ?Sized> DriverLink for Box<L> {
     ) -> Result<VirtualInfo, String> {
         (**self).attach(endpoint, direction, ring, wake)
     }
-    fn detach(&mut self, endpoint: u32) {
-        (**self).detach(endpoint)
+    fn detach(&mut self, endpoint: u32, direction: Direction) {
+        (**self).detach(endpoint, direction)
     }
 }
 
@@ -312,11 +326,16 @@ impl<L: DriverLink> VirtualEndpoints<L> {
     }
 
     fn attach(&mut self, endpoint: u32, direction: Direction) -> Result<Attached, String> {
-        if self.streams.iter().any(|(_, s)| s.endpoint == endpoint) {
-            return Err(format!("virtual endpoint {endpoint} is already attached"));
+        let is_source = direction == Direction::FromApps;
+        if self
+            .streams
+            .iter()
+            .any(|(_, s)| s.endpoint == endpoint && s.is_source == is_source)
+        {
+            return Err(format!("virtual endpoint {endpoint} ({direction:?}) is already attached"));
         }
         let ring = Arc::new(SharedRing::new(SHARED_RING_FRAMES)?);
-        let wake: Arc<dyn Wake> = Arc::new(StdWake::default());
+        let wake = self.link.new_wake()?;
         let info = self.link.attach(endpoint, direction, ring.clone(), wake.clone())?;
         Ok(Attached {
             ring,
@@ -356,7 +375,8 @@ impl<L: DriverLink> VirtualEndpoints<L> {
         let (writer, reader) = RingSizing::for_bursts(period, self.mix_burst).input_ring();
         let stats = Arc::new(StreamStats::default());
         let pump = Pump::Source(SourcePump::new(&ring, writer, stats.clone()));
-        let thread = PumpThread::spawn(pump, wake, stats.clone()).inspect_err(|_| self.link.detach(endpoint))?;
+        let thread = PumpThread::spawn(pump, wake, stats.clone())
+            .inspect_err(|_| self.link.detach(endpoint, Direction::FromApps))?;
         Ok((reader, self.add(endpoint, node, true, stats, ring, thread)))
     }
 
@@ -366,7 +386,8 @@ impl<L: DriverLink> VirtualEndpoints<L> {
         let (writer, reader) = RingSizing::for_bursts(self.mix_burst, period).ring();
         let stats = Arc::new(StreamStats::default());
         let pump = Pump::Mic(MicPump::new(&ring, reader, stats.clone(), period));
-        let thread = PumpThread::spawn(pump, wake, stats.clone()).inspect_err(|_| self.link.detach(endpoint))?;
+        let thread = PumpThread::spawn(pump, wake, stats.clone())
+            .inspect_err(|_| self.link.detach(endpoint, Direction::ToApps))?;
         Ok((writer, self.add(endpoint, node, false, stats, ring, thread)))
     }
 
@@ -385,7 +406,8 @@ impl<L: DriverLink> VirtualEndpoints<L> {
         };
         let (_, s) = self.streams.remove(i);
         drop(s.thread); // stop the pump first, then the driver lets go of the ring
-        self.link.detach(s.endpoint);
+        let direction = if s.is_source { Direction::FromApps } else { Direction::ToApps };
+        self.link.detach(s.endpoint, direction);
         drop(s.ring);
         true
     }
@@ -570,7 +592,8 @@ impl DriverLink for FakeDriver {
         })
     }
 
-    fn detach(&mut self, endpoint: u32) {
+    fn detach(&mut self, endpoint: u32, _direction: Direction) {
+        // A fake endpoint has one direction (checked at attach), so the ID is enough.
         if let Some(i) = self.running.iter().position(|(id, ..)| *id == endpoint) {
             let (_, stop, thread) = self.running.remove(i);
             stop.store(true, Relaxed);
@@ -583,7 +606,8 @@ impl Drop for FakeDriver {
     fn drop(&mut self) {
         let ids: Vec<u32> = self.running.iter().map(|(id, ..)| *id).collect();
         for id in ids {
-            self.detach(id);
+            let direction = self.endpoints.iter().find(|e| e.id == id).map_or(Direction::FromApps, |e| e.direction);
+            self.detach(id, direction);
         }
     }
 }
@@ -669,7 +693,7 @@ mod tests {
             d.attach(1, Direction::FromApps, ring(), wake()).is_err(),
             "already attached"
         );
-        d.detach(1);
+        d.detach(1, Direction::FromApps);
         assert!(
             d.attach(1, Direction::FromApps, ring(), wake()).is_ok(),
             "re-attach after detach"

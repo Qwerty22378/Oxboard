@@ -23,8 +23,13 @@ Steps can be re-run individually: `create-vm.sh <role> [--force]`, `provision.sh
 ## Daily loop
 ```bash
 tools/vm/vm.sh kd                                   # terminal 1: kernel debugger, waits for the target
-tools/vm/build-driver.sh                            # terminal 2: sync tree → sb-build, `cargo make` in driver/
-tools/vm/deploy-driver.sh target/vm/<pkg> --hwid 'Root\SoundboardVirtualAudio' [--verifier]
+tools/vm/build-driver.sh                            # terminal 2: sync tree → sb-build, `cargo make` in crates/sb-driver/
+tools/vm/deploy-driver.sh target/vm/sb_driver_package --hwid 'Root\SoundboardVirtualAudio' [--verifier]
+tools/vm/restart-driver.sh                          # unload + reload the driver (finds the device by name)
+tools/vm/lsp-sync.sh                                # copy the WDK/ACX bindings for rust-analyzer (after build.rs changes)
+tools/vm/audio-test.sh [--capture ..] [--render ..] # record an endpoint while playing a tone into another (levels, dropouts)
+tools/vm/driver-probe.sh --hostile                  # D6: bad requests, cancel, detach, close: each must be refused/handled
+tools/vm/driver-probe.sh --from 2 --to 1            # D6: attach engine rings (elevated); add --tamper / --abandon
 ```
 `deploy-driver.sh` reverts the target to its baseline first (so a BSOD never costs anything), trusts the
 package's test cert, installs with `pnputil`, creates the device with `devgen`, and prints device status and recent errors.
@@ -73,3 +78,8 @@ Other commands: `vm.sh status | start | stop | ssh <role> [cmd] | view <role> | 
 - **The target doesn't take Windows updates** (baseline stays stable). The build VM downloads updates but never reboots while you're logged on.
 - **The target's firmware variables aren't part of the baseline.** Only the disk reverts, which is fine for driver installs.
 - **No guest internet?** Docker's firewall rules can block libvirt NAT. Check with `vm.sh ssh build 'Test-Connection 1.1.1.1 -Count 1'`.
+
+Audio *content* doesn't survive session 0 (everything over SSH): capture streams deliver
+silence flagged SILENT, and render data reaches the driver as zeros. Timing, frame counts and
+lifetime can be tested over SSH; to hear or measure actual audio, run the same tools from a
+logged-in session on sb-target's console.

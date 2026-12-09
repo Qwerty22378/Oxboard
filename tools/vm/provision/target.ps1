@@ -42,6 +42,11 @@ switch ($Stage) {
     bcdedit /dbgsettings net hostip:$DebugHost port:$Port key:$Key | Out-Null
     if ($LASTEXITCODE) { throw "bcdedit /dbgsettings failed" }
 
+    # Let DbgPrint (wdk::println!) through to kd; Windows drops it by default. Read at boot.
+    $filter = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Debug Print Filter'
+    New-Item $filter -Force | Out-Null
+    New-ItemProperty $filter -Name DEFAULT -PropertyType DWord -Value 0xFFFFFFFF -Force | Out-Null
+
     # KDNET drives the NIC directly; tell it which PCI device (the e1000e) to use.
     $nic = Get-NetAdapter -Physical | Where-Object InterfaceDescription -match '82574' | Select-Object -First 1
     if (-not $nic) { throw "e1000e (Intel 82574L) NIC not found" }
@@ -64,7 +69,8 @@ switch ($Stage) {
         'VBS running'       = $dg.VirtualizationBasedSecurityStatus -eq 2
         'HVCI running'      = $dg.SecurityServicesRunning -contains 2
         'devgen.exe staged' = Test-Path C:\tools\devgen.exe
+        'DbgPrint unfiltered' = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Debug Print Filter' -ErrorAction SilentlyContinue).DEFAULT -eq 0xFFFFFFFF
     }
-    $checks.GetEnumerator() | ForEach-Object { '{0,-18} {1}' -f $_.Key, $(if ($_.Value) { 'yes' } else { 'NO' }) }
+    $checks.GetEnumerator() | ForEach-Object { '{0,-20} {1}' -f $_.Key, $(if ($_.Value) { 'yes' } else { 'NO' }) }
 }
 }

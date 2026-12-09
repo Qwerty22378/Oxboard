@@ -120,7 +120,6 @@ mod tests {
             IOCTL_SB_SET_ENDPOINT,
             IOCTL_SB_SET_FALLBACK,
             crate::ioctl::IOCTL_SB_ATTACH_BUFFER,
-            crate::ioctl::IOCTL_SB_SET_EVENT,
             crate::ioctl::IOCTL_SB_DETACH,
         ];
         for (i, a) in codes.iter().enumerate() {

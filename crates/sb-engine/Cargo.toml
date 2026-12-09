@@ -28,10 +28,16 @@ features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Threading",           # events, MMCSS (avrt)
     "Win32_Security",                   # CreateEventW
+    "Win32_Storage_FileSystem",         # CreateFileW (the driver's stream device)
+    "Win32_System_IO",                  # DeviceIoControl, OVERLAPPED
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
 ]
 
 [[example]]
 name = "virtual"
+required-features = ["driver"]
+
+[[example]]
+name = "driver_probe"
 required-features = ["driver"]

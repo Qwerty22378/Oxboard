@@ -227,8 +227,8 @@ pub fn start_wasapi(
     Ok((engine, mix))
 }
 
-/// [`start_wasapi`], plus the driver's virtual endpoints served through `link` (the real
-/// driver's IOCTL link arrives with D6; `backend::driver::FakeDriver` plays it until then).
+/// [`start_wasapi`], plus the driver's virtual endpoints served through `link`: the real
+/// driver (`backend::driver_ioctl::IoctlDriver`) or `backend::driver::FakeDriver`.
 #[cfg(all(windows, feature = "driver"))]
 pub fn start_wasapi_with_driver(
     block: usize,

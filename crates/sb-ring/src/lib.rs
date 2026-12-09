@@ -282,6 +282,19 @@ impl Consumer {
         n
     }
 
+    /// Drop all but the newest `keep` frames, so a reader that starts late (or was away)
+    /// doesn't play stale audio. Returns the frames dropped.
+    pub fn skip_to(&mut self, keep: usize) -> usize {
+        let avail = self.available();
+        if avail <= keep {
+            return 0;
+        }
+        let dropped = avail - keep;
+        self.read = self.read.wrapping_add(dropped as u64);
+        self.layout.header().read_index.store(self.read, Ordering::Release);
+        dropped
+    }
+
     /// Fill `out` completely: ring data first, silence for the rest (counted as underrun).
     pub fn read_or_silence(&mut self, out: &mut [Frame]) -> usize {
         let n = self.read(out);
@@ -473,5 +486,20 @@ mod tests {
             }
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn skip_to_keeps_the_newest_frames() {
+        let (_m, mut p, mut c) = ring(64);
+        assert_eq!(p.write(&frames(0..40)), 40);
+        assert_eq!(c.skip_to(10), 30);
+        let mut out = vec![[0.0; 2]; 10];
+        assert_eq!(c.read(&mut out), 10);
+        assert_eq!(out, frames(30..40));
+        // Nothing (or less than `keep`) queued: nothing dropped.
+        assert_eq!(c.skip_to(10), 0);
+        p.write(&frames(40..45));
+        assert_eq!(c.skip_to(10), 0);
+        assert_eq!(c.available(), 5);
     }
 }

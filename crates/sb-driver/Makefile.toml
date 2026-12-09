@@ -1,0 +1,19 @@
+extend = "target/rust-driver-makefile.toml"
+[config]
+load_script = '''
+#!@rust
+//! ```cargo
+//! [dependencies]
+//! wdk-build = "0.6.0"
+//! ```
+#![allow(unused_doc_comments)]
+wdk_build::cargo_make::load_rust_driver_makefile()?
+'''
+
+
+
+[env]
+# cargo-make counts path dependencies as workspace members when [workspace] lists none, and
+# would run the driver build in ../sb-ring too (where there's no wdk-build). It's just a
+# library of this crate: skip it.
+CARGO_MAKE_WORKSPACE_SKIP_MEMBERS = ["../sb-ring", "*sb-ring"]

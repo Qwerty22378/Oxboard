@@ -1,0 +1,48 @@
+[package]
+name = "sb-driver"
+version = "0.1.0"
+description = "The soundboard's muscle: exposes endpoints(ACX/KMDF) for the soundboard"
+edition = "2024"
+license = "MIT"
+rust-version = "1.86"
+
+[lib]
+crate-type = ["cdylib"]
+
+[package.metadata.wdk.driver-model]
+driver-type = "KMDF"
+kmdf-version-major = 1
+target-kmdf-version-minor = 31   # what ACX 1.1 + the AudioCodec sample use 
+
+[dependencies]
+wdk = "=0.5.0"
+wdk-sys = "=0.5.2"
+wdk-alloc = "=0.4.2"
+wdk-panic = "=0.5.0"
+# The shared ring and the data-plane IOCTL ABI, shared with the engine (no_std, no deps).
+sb-ring = { path = "../sb-ring" }
+
+[build-dependencies]
+wdk-build = "=0.6.0"
+bindgen = "0.73"
+
+
+# Its own workspace: kernel profiles (panic = "abort") only apply at a workspace root, and the
+# user-mode workspace must not try to build a driver. The root Cargo.toml excludes this crate.
+[workspace]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+
+# Every unsafe block needs its own '// SAFETY:' note, one unsafe op per block.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+
+
+[lints.clippy]
+undocumented_unsafe_blocks = "forbid"
+multiple_unsafe_ops_per_block = "forbid"

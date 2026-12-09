@@ -5,6 +5,7 @@
 #   --verifier   enable Driver Verifier (standard flags) on the package's .sys files, then reboot
 #   --no-revert  install on top of the current state instead of reverting to the baseline first
 # Attach the debugger in another terminal first (tools/vm/vm.sh kd) to catch bugchecks live.
+# DbgPrint output (wdk::println!) is unfiltered on the target, so it shows up in kd.
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
 
@@ -24,6 +25,20 @@ NAME=$(basename "$PKG")
 SYS=$(cd "$PKG" && ls *.sys 2>/dev/null | paste -sd' ' || true)
 
 if (( REVERT )); then info "Reverting sb-target to its clean baseline"; "$VM_DIR/vm.sh" revert; else wait_ssh target 120; fi
+
+# Let DbgPrint (wdk::println!) through to kd. Windows drops it by default and reads this value
+# only at boot, so reboot when it was missing. A baseline sealed before this setting existed
+# lacks it, so a revert costs one extra reboot each deploy until the target is re-sealed.
+FILTER='HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Debug Print Filter'
+if [[ $(vm_ps sb-target "
+  if ((Get-ItemProperty '$FILTER' -ErrorAction SilentlyContinue).DEFAULT -eq 0xFFFFFFFF) { 'set'; exit }
+  New-Item '$FILTER' -Force | Out-Null
+  New-ItemProperty '$FILTER' -Name DEFAULT -PropertyType DWord -Value 0xFFFFFFFF -Force | Out-Null
+  'new'") == new ]]; then
+  info "Unfiltered DbgPrint; rebooting so it takes effect"
+  vm_ps sb-target "Restart-Computer -Force" || true
+  sleep 20; wait_ssh target 600
+fi
 
 info "Copying $NAME"
 vm_ps sb-target "Remove-Item -Recurse -Force C:\\deploy\\$NAME -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force C:\\deploy | Out-Null"

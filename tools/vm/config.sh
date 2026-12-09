@@ -58,17 +58,34 @@ wait_ssh() {
 
 REMOTE_SRC='C:\src\soundboard'   # working-tree copy on sb-build
 
+# Build caches inside the tree that a sync must keep (repo-relative, Windows separators). The
+# driver is its own workspace and keeps its target/ beside its Cargo.lock: wdk-build finds the
+# driver's manifest by walking up from OUT_DIR to the first Cargo.lock, so a target dir under
+# the root target/ would make it read the root workspace's Cargo.toml instead.
+KEEP_CACHES=('crates\sb-driver\target')
+
 # Copy the working tree (tracked + untracked, minus .gitignore'd) to $REMOTE_SRC on sb-build.
-# Everything except the build cache (target/) is replaced, so deleted files don't linger.
+# Everything except the build caches (target/ and KEEP_CACHES) is replaced, so deleted files
+# don't linger. KEEP_CACHES are moved aside into target/ meanwhile (same volume: instant).
 sync_tree() {
   info "Syncing working tree to sb-build"
   local tgz; tgz=$(mktemp --suffix=.tgz)
   git -C "$REPO_DIR" ls-files -z --cached --others --exclude-standard | tar -C "$REPO_DIR" --null -T - -czf "$tgz"
   "${SCP[@]}" -q "$tgz" sb-build:C:/src/soundboard.tgz
   rm -f "$tgz"
+  local keep; keep=$(printf "'%s'," "${KEEP_CACHES[@]}"); keep=${keep%,}
   vm_ps sb-build "
-    New-Item -ItemType Directory -Force '$REMOTE_SRC' | Out-Null
+    \$keep = @($keep)
+    New-Item -ItemType Directory -Force '$REMOTE_SRC\\target\\.kept' | Out-Null
+    foreach (\$k in \$keep) {
+      \$aside = '$REMOTE_SRC\\target\\.kept\\' + (\$k -replace '\\\\', '_')
+      if (Test-Path \"$REMOTE_SRC\\\$k\") { Remove-Item -Recurse -Force \$aside -ErrorAction SilentlyContinue; Move-Item \"$REMOTE_SRC\\\$k\" \$aside }
+    }
     Get-ChildItem '$REMOTE_SRC' -Force | Where-Object Name -ne 'target' | Remove-Item -Recurse -Force
     tar -xzf C:\\src\\soundboard.tgz -C '$REMOTE_SRC'
-    if (\$LASTEXITCODE) { exit 1 }"
+    if (\$LASTEXITCODE) { exit 1 }
+    foreach (\$k in \$keep) {
+      \$aside = '$REMOTE_SRC\\target\\.kept\\' + (\$k -replace '\\\\', '_')
+      if ((Test-Path \$aside) -and (Test-Path (Split-Path \"$REMOTE_SRC\\\$k\"))) { Move-Item \$aside \"$REMOTE_SRC\\\$k\" }
+    }"
 }

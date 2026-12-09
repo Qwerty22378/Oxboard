@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["crates/sb-driver"]   # its own workspace: kernel profiles, built with cargo make
 
 [workspace.package]
 edition = "2024"
