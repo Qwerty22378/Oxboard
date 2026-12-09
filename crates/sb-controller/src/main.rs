@@ -215,7 +215,8 @@ fn engine_spawner(
 fn open_driver(fake: bool) -> Option<sb_controller::OpenDriver> {
     use sb_controller::driver::{FakeDriver, Transport};
     if fake {
-        let fake = FakeDriver::new(8, 2);
+        // Every slot of the real driver; the engine host's --fake-driver serves them all.
+        let fake = FakeDriver::new(sb_ring::control::MAX_ENDPOINTS as u32);
         return Some(Box::new(move || Ok(Box::new(fake.clone()) as Box<dyn Transport>)));
     }
     #[cfg(windows)]

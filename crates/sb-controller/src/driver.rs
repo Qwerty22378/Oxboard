@@ -1,26 +1,30 @@
-//! The driver's control plane: the virtual endpoint pool, through the driver's control device
-//! (`\\.\SoundboardControl`, see `sb_ring::control::CONTROL_PATH`).
+//! The driver's control plane: creating and destroying the driver's endpoints, through its
+//! control device (`\\.\SoundboardControl`, see `sb_ring::control::CONTROL_PATH`), control ABI 2.
 //!
 //! - [`ControlClient`] speaks the ABI in `sb_ring::control` over any [`Transport`].
 //! - [`FakeDriver`] is a transport that *is* a driver: it parses and validates requests the
-//!   way the kernel side must (D7), keeps a pool, and makes up Windows endpoint IDs. Tests and
-//!   `--fake-driver` use it, so the encoding is exercised before the driver exists.
+//!   way the kernel side does (the same `sb_ring::control` rules), keeps slots, and makes up
+//!   instance paths. Tests and `--fake-driver` use it.
 //! - `DeviceTransport` (Windows) opens the control device by path and calls `DeviceIoControl`.
 //! - [`spawn`] runs a client on a worker thread: IOCTLs can block, the actor never waits.
-//!   Each job reports the pool as it is afterwards (observations), then its result.
+//!   Each job reports the endpoints as they are afterwards (observations), then its result.
 //!
 //! The control device has no device interface, so nothing announces the driver arriving.
 //! The worker keeps **retrying the open** with backoff while the driver is missing, and while
 //! connected it **checks on the driver** every few seconds (`GET_INFO`). Any failed check means
 //! the driver is going away (it purges its queues on removal): the worker closes its handle at
 //! once, since the control device is exclusive and the old driver can't unload while we hold
-//! it, reports the pool gone, and goes back to retrying. A reinstalled driver starts with an
-//! empty pool, which routing re-enables.
+//! it, reports the endpoints gone, and goes back to retrying. A reinstalled driver starts with
+//! no endpoints; routing creates them again.
+//!
+//! The driver can't know Windows' endpoint IDs: it reports each endpoint's device instance
+//! path, and the controller matches Windows' audio endpoint to it (`AppState::relink`).
 
 use crate::actor::{Inbox, Msg};
 use crate::state::{DriverStatus, Observation, PoolEndpoint};
-use sb_ring::control::{self, DriverInfo, EndpointInfo, SetEndpoint, SetFallback, TEXT};
-use sb_ring::ioctl::Direction;
+use sb_ring::control::{
+    self, CreateEndpoint, DriverInfo, EndpointId, EndpointInfo, INSTANCE_TEXT, SetFallback, TEXT,
+};
 use sb_shared::ui::{DeviceKey, Flow};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -32,17 +36,21 @@ pub trait Transport: Send {
     fn ioctl(&mut self, code: u32, input: &[u8], output: &mut [u8]) -> Result<usize, String>;
 }
 
-/// An endpoint of the pool, as the controller sees it.
+/// An endpoint of the driver, as the controller sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub id: u32,
-    /// `Render`: apps play into it (the engine reads it). `Capture`: a virtual mic.
+    /// `control::KIND_*`.
+    pub kind: u32,
+    /// `Render`: apps play into it (the engine reads it). `Capture`: a virtual mic. (A cable
+    /// is reported as `Render`: that's the half the controller uses.)
     pub flow: Flow,
-    pub enabled: bool,
+    /// `control::STATE_*`.
+    pub state: u32,
     pub loopback_fallback: bool,
     pub name: String,
-    /// Its Windows endpoint while enabled.
-    pub device: Option<DeviceKey>,
+    /// The child's device instance path, empty until it's ready.
+    pub instance: String,
 }
 
 /// The bytes of a `repr(C)` record (no padding in the ABI's records).
@@ -56,8 +64,22 @@ fn read<T: Copy>(b: &[u8]) -> Option<T> {
     (b.len() >= size_of::<T>()).then(|| unsafe { std::ptr::read_unaligned(b.as_ptr().cast::<T>()) })
 }
 
-fn text_of(t: &[u16; TEXT]) -> String {
+fn text_of<const N: usize>(t: &[u16; N]) -> String {
     String::from_utf16_lossy(control::text(t))
+}
+
+/// A name the driver accepts: control characters become spaces, it's cut to fit (to what
+/// Windows shows anyway), and an empty one becomes "Soundboard".
+fn driver_name(name: &str) -> [u16; TEXT] {
+    let clean: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(TEXT / 2)
+        .collect();
+    let clean = if clean.trim().is_empty() { "Soundboard".to_owned() } else { clean };
+    let mut out = [0; TEXT];
+    control::set_text(&mut out, &clean);
+    out
 }
 
 pub struct ControlClient {
@@ -92,48 +114,54 @@ impl ControlClient {
         Ok(())
     }
 
+    /// Slots the driver has: endpoint IDs are `0..slots()`.
+    pub fn slots(&self) -> u32 {
+        self.info.max_endpoints.min(control::MAX_ENDPOINTS as u32)
+    }
+
     pub fn list(&mut self) -> Result<Vec<Endpoint>, String> {
         let mut out = vec![0u8; control::MAX_ENDPOINTS * size_of::<EndpointInfo>()];
         let n = self.t.ioctl(control::IOCTL_SB_LIST_ENDPOINTS, &[], &mut out)?;
         let records = out[..n.min(out.len())].chunks_exact(size_of::<EndpointInfo>());
         Ok(records
             .filter_map(read::<EndpointInfo>)
-            .filter_map(|e| {
-                let flow = match e.direction {
-                    d if d == Direction::FromApps as u32 => Flow::Render,
-                    d if d == Direction::ToApps as u32 => Flow::Capture,
-                    _ => return None,
-                };
-                let enabled = e.state == control::STATE_ENABLED;
-                let id = text_of(&e.windows_id);
-                Some(Endpoint {
-                    id: e.id,
-                    flow,
-                    enabled,
-                    loopback_fallback: e.fallback == control::FALLBACK_LOOPBACK,
-                    name: text_of(&e.name),
-                    device: (enabled && !id.is_empty()).then_some(DeviceKey(id)),
-                })
+            .filter(|e| control::valid_kind(e.kind))
+            .map(|e| Endpoint {
+                id: e.id,
+                kind: e.kind,
+                flow: if e.kind == control::KIND_MIC { Flow::Capture } else { Flow::Render },
+                state: e.state,
+                loopback_fallback: e.fallback == control::FALLBACK_LOOPBACK,
+                name: text_of(&e.name),
+                instance: text_of(&e.instance_id),
             })
             .collect())
     }
 
-    /// Enable (named `name`; empty keeps the name) or disable an endpoint.
-    pub fn set_endpoint(&mut self, id: u32, enabled: bool, name: &str) -> Result<(), String> {
-        let mut req = SetEndpoint {
-            id,
-            state: if enabled {
-                control::STATE_ENABLED
+    /// Create an endpoint of `kind` in slot `id` (`None`: any free slot), named `name`
+    /// (cleaned up and cut to fit). Returns the slot it got.
+    pub fn create(&mut self, id: Option<u32>, kind: u32, loopback: bool, name: &str) -> Result<u32, String> {
+        let req = CreateEndpoint {
+            id: id.unwrap_or(control::ID_ANY),
+            kind,
+            fallback: if loopback {
+                control::FALLBACK_LOOPBACK
             } else {
-                control::STATE_DISABLED
+                control::FALLBACK_SILENCE
             },
-            name: [0; TEXT],
+            _reserved: 0,
+            name: driver_name(name),
         };
-        // Names longer than Windows shows anyway are cut, not refused.
-        let short: String = name.chars().take(TEXT / 2).collect();
-        control::set_text(&mut req.name, &short);
+        let mut out = [0u8; size_of::<EndpointId>()];
+        let n = self.t.ioctl(control::IOCTL_SB_CREATE_ENDPOINT, bytes_of(&req), &mut out)?;
+        let reply: EndpointId = read(&out[..n]).ok_or("short CREATE_ENDPOINT reply")?;
+        Ok(reply.id)
+    }
+
+    /// Destroy an endpoint. Returns at once; it's listed as removing until it's gone.
+    pub fn destroy(&mut self, id: u32) -> Result<(), String> {
         self.t
-            .ioctl(control::IOCTL_SB_SET_ENDPOINT, bytes_of(&req), &mut [])
+            .ioctl(control::IOCTL_SB_DESTROY_ENDPOINT, bytes_of(&EndpointId { id }), &mut [])
             .map(drop)
     }
 
@@ -152,59 +180,40 @@ impl ControlClient {
     }
 }
 
-/// A driver in user mode: the pool, behind the same ABI. Render endpoints 1..=`render`, then
-/// capture endpoints.
+/// A driver in user mode: `slots` endpoint slots, behind the same ABI and the same
+/// validation. Created endpoints are ready at once; destroyed ones are gone at once.
 #[derive(Clone)]
 pub struct FakeDriver {
     inner: Arc<Mutex<FakePool>>,
 }
 
 struct FakePool {
+    slots: u32,
     endpoints: BTreeMap<u32, EndpointInfo>,
-    /// Fail every `SET_ENDPOINT` with this (tests).
-    fail_set: Option<String>,
+    /// Fail every create and destroy with this (tests).
+    fail: Option<String>,
     /// Removed (tests): every request fails, like a driver purging its queues on the way out.
     removed: bool,
-    /// The pool as a freshly loaded driver has it.
-    fresh: BTreeMap<u32, EndpointInfo>,
 }
 
 impl FakeDriver {
-    pub fn new(render: u32, capture: u32) -> Self {
-        let mut endpoints = BTreeMap::new();
-        for id in 1..=render + capture {
-            let direction = if id <= render {
-                Direction::FromApps
-            } else {
-                Direction::ToApps
-            };
-            let mut e = EndpointInfo {
-                id,
-                direction: direction as u32,
-                state: control::STATE_DISABLED,
-                fallback: control::FALLBACK_SILENCE,
-                name: [0; TEXT],
-                windows_id: [0; TEXT],
-            };
-            control::set_text(&mut e.name, &format!("Soundboard {id}"));
-            endpoints.insert(id, e);
-        }
+    pub fn new(slots: u32) -> Self {
         Self {
             inner: Arc::new(Mutex::new(FakePool {
-                fresh: endpoints.clone(),
-                endpoints,
-                fail_set: None,
+                slots: slots.min(control::MAX_ENDPOINTS as u32),
+                endpoints: BTreeMap::new(),
+                fail: None,
                 removed: false,
             })),
         }
     }
 
     /// Take the driver away (`true`): every request fails until it's back. Coming back is a
-    /// fresh load: the pool is as `new` made it (the real driver forgets everything).
+    /// fresh load: no endpoints (the real driver forgets everything).
     pub fn set_removed(&self, removed: bool) {
         let mut pool = self.lock();
         if pool.removed && !removed {
-            pool.endpoints = pool.fresh.clone();
+            pool.endpoints.clear();
         }
         pool.removed = removed;
     }
@@ -213,12 +222,23 @@ impl FakeDriver {
         self.lock().removed
     }
 
-    /// Make `SET_ENDPOINT` fail (or succeed again with `None`).
-    pub fn fail_set_endpoint(&self, reason: Option<&str>) {
-        self.lock().fail_set = reason.map(str::to_owned);
+    /// Make creates and destroys fail (or succeed again with `None`).
+    pub fn fail_jobs(&self, reason: Option<&str>) {
+        self.lock().fail = reason.map(str::to_owned);
     }
 
-    /// The Windows endpoint ID the fake gives an enabled endpoint.
+    /// The instance path the fake gives an endpoint, shaped like the real driver's.
+    pub fn instance_id(id: u32, kind: u32) -> String {
+        let kind = match kind {
+            control::KIND_MIC => "MIC",
+            control::KIND_CABLE => "CABLE",
+            _ => "SPEAKER",
+        };
+        format!(r"SOUNDBOARD\{kind}\1&5B0A1D&0&{id}")
+    }
+
+    /// A Windows endpoint ID for a fake endpoint (tests pair it with the instance path, the
+    /// way Windows' endpoint builder would).
     pub fn windows_id(id: u32, flow: Flow) -> DeviceKey {
         let f = (flow == Flow::Capture) as u8;
         DeviceKey(format!(
@@ -231,6 +251,23 @@ impl FakeDriver {
     }
 }
 
+/// `T` from exactly its size of input, or why not.
+fn exact<T: Copy>(input: &[u8], what: &str) -> Result<T, String> {
+    read(input)
+        .filter(|_| input.len() == size_of::<T>())
+        .ok_or(format!("bad {what} size"))
+}
+
+/// Write a record into `output`, or refuse.
+fn reply<T: Copy>(output: &mut [u8], v: &T) -> Result<usize, String> {
+    let b = bytes_of(v);
+    if output.len() < b.len() {
+        return Err("buffer too small".into());
+    }
+    output[..b.len()].copy_from_slice(b);
+    Ok(b.len())
+}
+
 impl Transport for FakeDriver {
     fn ioctl(&mut self, code: u32, input: &[u8], output: &mut [u8]) -> Result<usize, String> {
         let mut pool = self.lock();
@@ -238,20 +275,15 @@ impl Transport for FakeDriver {
             return Err("the device has been removed".into());
         }
         match code {
-            control::IOCTL_SB_GET_INFO => {
-                let info = DriverInfo {
+            control::IOCTL_SB_GET_INFO => reply(
+                output,
+                &DriverInfo {
                     abi_version: control::CONTROL_ABI,
                     driver_version: 0,
-                    endpoints: pool.endpoints.len() as u32,
+                    max_endpoints: pool.slots,
                     _reserved: 0,
-                };
-                let b = bytes_of(&info);
-                if output.len() < b.len() {
-                    return Err("buffer too small".into());
-                }
-                output[..b.len()].copy_from_slice(b);
-                Ok(b.len())
-            }
+                },
+            ),
             control::IOCTL_SB_LIST_ENDPOINTS => {
                 let size = size_of::<EndpointInfo>();
                 let mut n = 0;
@@ -261,50 +293,69 @@ impl Transport for FakeDriver {
                 }
                 Ok(n)
             }
-            control::IOCTL_SB_SET_ENDPOINT => {
-                let req: SetEndpoint = read(input)
-                    .filter(|_| input.len() == size_of::<SetEndpoint>())
-                    .ok_or("bad SET_ENDPOINT size")?;
-                if let Some(why) = &pool.fail_set {
+            control::IOCTL_SB_CREATE_ENDPOINT => {
+                let req: CreateEndpoint = exact(input, "CREATE_ENDPOINT")?;
+                if output.len() < size_of::<EndpointId>() {
+                    return Err("buffer too small".into());
+                }
+                if !control::valid_kind(req.kind) {
+                    return Err(format!("bad kind {}", req.kind));
+                }
+                if !control::fallback_allowed(req.kind, req.fallback) {
+                    return Err(format!("fallback {} not allowed for kind {}", req.fallback, req.kind));
+                }
+                if !control::valid_name(&req.name) {
+                    return Err("bad name".into());
+                }
+                if let Some(why) = &pool.fail {
                     return Err(why.clone());
                 }
-                if req.state > control::STATE_ENABLED {
-                    return Err(format!("bad state {}", req.state));
+                let id = if req.id == control::ID_ANY {
+                    (0..pool.slots)
+                        .find(|i| !pool.endpoints.contains_key(i))
+                        .ok_or("all endpoint slots are in use")?
+                } else if req.id >= pool.slots {
+                    return Err(format!("no slot {}", req.id));
+                } else if pool.endpoints.contains_key(&req.id) {
+                    return Err(format!("slot {} is busy", req.id));
+                } else {
+                    req.id
+                };
+                let mut instance_id = [0u16; INSTANCE_TEXT];
+                control::set_text(&mut instance_id, &Self::instance_id(id, req.kind));
+                pool.endpoints.insert(
+                    id,
+                    EndpointInfo {
+                        id,
+                        kind: req.kind,
+                        state: control::STATE_READY,
+                        fallback: req.fallback,
+                        name: req.name,
+                        instance_id,
+                    },
+                );
+                reply(output, &EndpointId { id })
+            }
+            control::IOCTL_SB_DESTROY_ENDPOINT => {
+                let req: EndpointId = exact(input, "DESTROY_ENDPOINT")?;
+                if let Some(why) = &pool.fail {
+                    return Err(why.clone());
                 }
-                let e = pool
-                    .endpoints
-                    .get_mut(&req.id)
+                pool.endpoints
+                    .remove(&req.id)
+                    .map(drop)
                     .ok_or(format!("no endpoint {}", req.id))?;
-                let name = control::text(&req.name);
-                if !name.is_empty() {
-                    if name.len() == TEXT {
-                        return Err("unterminated name".into());
-                    }
-                    e.name = req.name;
-                }
-                e.state = req.state;
-                e.windows_id = [0; TEXT];
-                if req.state == control::STATE_ENABLED {
-                    let flow = if e.direction == Direction::FromApps as u32 {
-                        Flow::Render
-                    } else {
-                        Flow::Capture
-                    };
-                    control::set_text(&mut e.windows_id, &Self::windows_id(e.id, flow).0);
-                }
                 Ok(0)
             }
             control::IOCTL_SB_SET_FALLBACK => {
-                let req: SetFallback = read(input)
-                    .filter(|_| input.len() == size_of::<SetFallback>())
-                    .ok_or("bad SET_FALLBACK size")?;
-                if req.fallback > control::FALLBACK_LOOPBACK {
-                    return Err(format!("bad fallback {}", req.fallback));
-                }
+                let req: SetFallback = exact(input, "SET_FALLBACK")?;
                 let e = pool
                     .endpoints
                     .get_mut(&req.id)
                     .ok_or(format!("no endpoint {}", req.id))?;
+                if !control::fallback_allowed(e.kind, req.fallback) {
+                    return Err(format!("fallback {} not allowed for kind {}", req.fallback, e.kind));
+                }
                 e.fallback = req.fallback;
                 Ok(0)
             }
@@ -393,23 +444,38 @@ impl Drop for DeviceTransport {
 /// Work for the driver worker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DriverJob {
-    /// Enable (with a name) or disable an endpoint; answered with `Msg::DriverDone { op }`.
-    SetEndpoint {
+    /// Create an endpoint of `kind` (`control::KIND_*`) in slot `id`, named `name`;
+    /// answered with `Msg::DriverDone { op }`.
+    Create {
         op: u64,
         id: u32,
-        enabled: bool,
+        kind: u32,
         name: String,
     },
+    /// Destroy the endpoint in slot `id`; answered with `Msg::DriverDone { op }`.
+    Destroy { op: u64, id: u32 },
     Stop,
+}
+
+impl DriverJob {
+    fn op(&self) -> Option<u64> {
+        match self {
+            DriverJob::Create { op, .. } | DriverJob::Destroy { op, .. } => Some(*op),
+            DriverJob::Stop => None,
+        }
+    }
 }
 
 impl From<&Endpoint> for PoolEndpoint {
     fn from(e: &Endpoint) -> Self {
         PoolEndpoint {
-            enabled: e.enabled,
+            // Being created or ready: it's there (Windows' endpoint follows when ready).
+            enabled: e.state != control::STATE_REMOVING,
             flow: e.flow,
             name: e.name.clone(),
-            device: e.device.clone(),
+            // Linked to Windows' endpoint by the state, through `instance`.
+            device: None,
+            instance: e.instance.clone(),
         }
     }
 }
@@ -495,13 +561,15 @@ enum Gone {
 fn refuse_until(deadline: Instant, rx: &Receiver<DriverJob>, inbox: &Inbox, why: &str) -> bool {
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(DriverJob::SetEndpoint { op, .. }) => {
-                let _ = inbox.send(Msg::DriverDone {
-                    op,
-                    result: Err(why.to_owned()),
-                });
-            }
             Ok(DriverJob::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
+            Ok(job) => {
+                if let Some(op) = job.op() {
+                    let _ = inbox.send(Msg::DriverDone {
+                        op,
+                        result: Err(why.to_owned()),
+                    });
+                }
+            }
             Err(RecvTimeoutError::Timeout) => return true,
         }
     }
@@ -514,6 +582,7 @@ fn connected(mut client: ControlClient, rx: &Receiver<DriverJob>, inbox: &Inbox,
         let mut out = Vec::new();
         if first {
             out.push(Observation::Driver(DriverStatus::Ready));
+            out.push(Observation::DriverSlots(client.slots()));
         }
         match client.list() {
             Ok(list) => {
@@ -541,8 +610,13 @@ fn connected(mut client: ControlClient, rx: &Receiver<DriverJob>, inbox: &Inbox,
     let mut next_check = Instant::now() + heartbeat;
     let lost = loop {
         match rx.recv_timeout(next_check.saturating_duration_since(Instant::now())) {
-            Ok(DriverJob::SetEndpoint { op, id, enabled, name }) => {
-                let result = client.set_endpoint(id, enabled, &name);
+            Ok(job @ (DriverJob::Create { .. } | DriverJob::Destroy { .. })) => {
+                let op = job.op().unwrap_or_default();
+                let result = match job {
+                    DriverJob::Create { id, kind, name, .. } => client.create(Some(id), kind, false, &name).map(drop),
+                    DriverJob::Destroy { id, .. } => client.destroy(id),
+                    DriverJob::Stop => unreachable!(),
+                };
                 // A failure may be the driver leaving rather than a refusal: check before
                 // reporting the pool.
                 let gone = result.as_ref().err().and_then(|_| client.ping().err());
@@ -584,60 +658,79 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_through_the_abi() {
-        let d = FakeDriver::new(8, 2);
+    fn endpoints_through_the_abi() {
+        let d = FakeDriver::new(4);
         let mut c = client(&d);
-        assert_eq!(c.info.endpoints, 10);
+        assert_eq!(c.slots(), 4);
+        assert!(c.list().unwrap().is_empty(), "nothing exists at boot");
+
+        assert_eq!(c.create(Some(2), control::KIND_SPEAKER, false, "Discord").unwrap(), 2);
+        assert_eq!(c.create(None, control::KIND_CABLE, true, "Cable").unwrap(), 0, "lowest free");
         let list = c.list().unwrap();
-        assert_eq!(list.len(), 10);
-        assert!(list.iter().all(|e| !e.enabled && e.device.is_none()));
-        assert_eq!(list.iter().filter(|e| e.flow == Flow::Render).count(), 8);
-
-        c.set_endpoint(3, true, "Discord").unwrap();
-        let e = c.list().unwrap().into_iter().find(|e| e.id == 3).unwrap();
-        assert!(e.enabled);
+        assert_eq!(list.len(), 2);
+        let e = list.iter().find(|e| e.id == 2).unwrap();
+        assert_eq!((e.kind, e.flow, e.state), (control::KIND_SPEAKER, Flow::Render, control::STATE_READY));
         assert_eq!(e.name, "Discord");
-        assert_eq!(e.device, Some(FakeDriver::windows_id(3, Flow::Render)));
-        c.set_fallback(3, true).unwrap();
-        assert!(c.list().unwrap()[2].loopback_fallback);
+        assert_eq!(e.instance, FakeDriver::instance_id(2, control::KIND_SPEAKER));
+        assert!(list.iter().find(|e| e.id == 0).unwrap().loopback_fallback);
 
-        // Disabling keeps the name, drops the Windows endpoint.
-        c.set_endpoint(3, false, "").unwrap();
-        let e = c.list().unwrap().into_iter().find(|e| e.id == 3).unwrap();
-        assert_eq!((e.enabled, e.name.as_str(), e.device), (false, "Discord", None));
-        assert!(c.set_endpoint(99, true, "x").unwrap_err().contains("no endpoint 99"));
-        // A very long name is cut to fit, not refused.
-        c.set_endpoint(1, true, &"y".repeat(200)).unwrap();
-        assert_eq!(c.list().unwrap()[0].name.len(), TEXT / 2);
+        // Refusals: a busy slot, a slot past the end, loopback on a speaker.
+        assert!(c.create(Some(2), control::KIND_MIC, false, "x").unwrap_err().contains("busy"));
+        assert!(c.create(Some(9), control::KIND_MIC, false, "x").is_err());
+        assert!(c.create(None, control::KIND_SPEAKER, true, "x").unwrap_err().contains("not allowed"));
+        assert!(c.set_fallback(2, true).is_err());
+        c.set_fallback(0, false).unwrap();
+
+        c.destroy(2).unwrap();
+        assert!(c.list().unwrap().iter().all(|e| e.id != 2));
+        assert!(c.destroy(2).unwrap_err().contains("no endpoint 2"));
+        // A very long name is cut to fit, control characters become spaces, empty is named.
+        let id = c.create(None, control::KIND_MIC, false, &"y".repeat(200)).unwrap();
+        assert_eq!(c.list().unwrap().iter().find(|e| e.id == id).unwrap().name.len(), TEXT / 2);
+        let id = c.create(None, control::KIND_MIC, false, "a\tb").unwrap();
+        assert_eq!(c.list().unwrap().iter().find(|e| e.id == id).unwrap().name, "a b");
+        c.destroy(id).unwrap();
+        let id = c.create(None, control::KIND_MIC, false, "  ").unwrap();
+        assert_eq!(c.list().unwrap().iter().find(|e| e.id == id).unwrap().name, "Soundboard");
+        // Slots 0, 1, 2 are taken: 3 is the last, then it's full.
+        assert_eq!(c.create(None, control::KIND_MIC, false, "x").unwrap(), 3);
+        assert!(c.create(None, control::KIND_MIC, false, "x").unwrap_err().contains("in use"));
     }
 
     #[test]
     fn the_fake_refuses_what_the_driver_must_refuse() {
-        let mut d = FakeDriver::new(2, 0);
-        let mut out = [0u8; 0];
-        // Short, long and garbage requests.
-        assert!(d.ioctl(control::IOCTL_SB_SET_ENDPOINT, &[1, 2, 3], &mut out).is_err());
-        let mut big = vec![0u8; size_of::<SetEndpoint>() + 1];
-        assert!(d.ioctl(control::IOCTL_SB_SET_ENDPOINT, &big, &mut out).is_err());
-        big.truncate(size_of::<SetEndpoint>());
-        big[4] = 7; // state 7
-        assert!(d.ioctl(control::IOCTL_SB_SET_ENDPOINT, &big, &mut out).is_err());
-        let mut unterminated = SetEndpoint {
-            id: 1,
-            state: control::STATE_ENABLED,
-            name: [b'a' as u16; TEXT],
+        let mut d = FakeDriver::new(2);
+        let mut out = [0u8; 4];
+        let good = CreateEndpoint {
+            id: control::ID_ANY,
+            kind: control::KIND_SPEAKER,
+            fallback: control::FALLBACK_SILENCE,
+            _reserved: 0,
+            name: driver_name("ok"),
         };
-        assert!(
-            d.ioctl(control::IOCTL_SB_SET_ENDPOINT, bytes_of(&unterminated), &mut out)
-                .is_err()
-        );
-        unterminated.name[TEXT - 1] = 0;
-        assert!(
-            d.ioctl(control::IOCTL_SB_SET_ENDPOINT, bytes_of(&unterminated), &mut out)
-                .is_ok()
-        );
+        // Short, long and garbage requests.
+        assert!(d.ioctl(control::IOCTL_SB_CREATE_ENDPOINT, &[1, 2, 3], &mut out).is_err());
+        let mut big = bytes_of(&good).to_vec();
+        big.push(0);
+        assert!(d.ioctl(control::IOCTL_SB_CREATE_ENDPOINT, &big, &mut out).is_err());
+        for bad in [
+            CreateEndpoint { kind: 0, ..good },
+            CreateEndpoint { kind: 7, ..good },
+            CreateEndpoint { fallback: 5, ..good },
+            CreateEndpoint { fallback: control::FALLBACK_LOOPBACK, ..good },
+            CreateEndpoint { name: [b'a' as u16; TEXT], ..good },
+            CreateEndpoint { name: [0; TEXT], ..good },
+            CreateEndpoint { id: 2, ..good },
+        ] {
+            assert!(d.ioctl(control::IOCTL_SB_CREATE_ENDPOINT, bytes_of(&bad), &mut out).is_err(), "{bad:?}");
+        }
+        // No room for the reply: refused before anything is created.
+        assert!(d.ioctl(control::IOCTL_SB_CREATE_ENDPOINT, bytes_of(&good), &mut [0u8; 2]).is_err());
+        assert_eq!(d.ioctl(control::IOCTL_SB_CREATE_ENDPOINT, bytes_of(&good), &mut out).unwrap(), 4);
+        assert!(d.ioctl(control::IOCTL_SB_DESTROY_ENDPOINT, &[0, 0], &mut []).is_err());
         assert!(d.ioctl(0x1234, &[], &mut out).is_err());
         // A list into a small buffer returns what fits.
+        d.ioctl(control::IOCTL_SB_CREATE_ENDPOINT, bytes_of(&good), &mut out).unwrap();
         let mut one = vec![0u8; size_of::<EndpointInfo>() + 10];
         assert_eq!(
             d.ioctl(control::IOCTL_SB_LIST_ENDPOINTS, &[], &mut one).unwrap(),
@@ -721,11 +814,11 @@ mod tests {
         }
     }
 
-    fn set(op: u64, id: u32, enabled: bool) -> DriverJob {
-        DriverJob::SetEndpoint {
+    fn create(op: u64, id: u32) -> DriverJob {
+        DriverJob::Create {
             op,
             id,
-            enabled,
+            kind: control::KIND_SPEAKER,
             name: "Discord".into(),
         }
     }
@@ -736,7 +829,7 @@ mod tests {
 
     #[test]
     fn a_driver_installed_later_is_found() {
-        let d = FakeDriver::new(2, 0);
+        let d = FakeDriver::new(2);
         d.set_removed(true);
         let open = Arc::default();
         let (inbox, rx) = mpsc::channel();
@@ -744,7 +837,7 @@ mod tests {
 
         assert_eq!(says_missing(&next(&rx)), Some("the soundboard driver isn't installed"));
         // Meanwhile jobs fail at once, with why.
-        jobs.send(set(1, 1, true)).unwrap();
+        jobs.send(create(1, 1)).unwrap();
         let Msg::DriverDone { op: 1, result: Err(why) } = next(&rx) else { panic!() };
         assert!(why.contains("isn't installed"));
         // Several retries fail the same way: the actor isn't told again.
@@ -754,7 +847,7 @@ mod tests {
         d.set_removed(false);
         let seen = until(&rx, says_ready);
         assert!(seen.iter().all(|m| says_missing(m).is_none()));
-        jobs.send(set(2, 1, true)).unwrap();
+        jobs.send(create(2, 0)).unwrap();
         let seen = until(&rx, |m| done(m, 2));
         assert!(matches!(seen.last(), Some(Msg::DriverDone { result: Ok(()), .. })));
 
@@ -766,12 +859,12 @@ mod tests {
     #[test]
     fn a_driver_that_goes_away_is_let_go_and_found_again() {
         use std::sync::atomic::Ordering::SeqCst;
-        let d = FakeDriver::new(2, 1);
+        let d = FakeDriver::new(3);
         let open = Arc::default();
         let (inbox, rx) = mpsc::channel();
         let (jobs, thread) = spawn_with(opener(&d, &open), FAST, inbox);
         until(&rx, says_ready);
-        jobs.send(set(1, 2, true)).unwrap();
+        jobs.send(create(1, 2)).unwrap();
         until(&rx, |m| done(m, 1));
 
         // The driver is being removed (an update): the heartbeat notices, and the handle is
@@ -780,9 +873,7 @@ mod tests {
         let seen = until(&rx, |m| says_missing(m).is_some());
         assert_eq!(open.load(SeqCst), 0, "the handle is closed");
         let Some(Msg::ObservedAll(all)) = seen.last() else { panic!() };
-        for id in 1..=3 {
-            assert!(all.contains(&Observation::Endpoint { id, state: None }), "endpoint {id} gone");
-        }
+        assert!(all.contains(&Observation::Endpoint { id: 2, state: None }), "endpoint 2 gone");
         assert!(says_missing(seen.last().unwrap()).unwrap().contains("went away"));
         // Then it's simply not installed, until the new one is.
         assert_eq!(says_missing(&next(&rx)), Some("the soundboard driver isn't installed"));
@@ -790,15 +881,9 @@ mod tests {
         d.set_removed(false);
         let seen = until(&rx, says_ready);
         let Some(Msg::ObservedAll(all)) = seen.last() else { panic!() };
-        // A fresh driver: every endpoint reported again, all disabled (routing re-enables).
-        let endpoints: Vec<_> = all
-            .iter()
-            .filter_map(|o| match o {
-                Observation::Endpoint { id, state: Some(e) } => Some((*id, e.enabled)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(endpoints, [(1, false), (2, false), (3, false)]);
+        // A fresh driver: no endpoints (routing creates them again), and its slot count.
+        assert!(all.iter().all(|o| !matches!(o, Observation::Endpoint { .. })));
+        assert!(all.contains(&Observation::DriverSlots(3)));
         assert_eq!(open.load(SeqCst), 1);
 
         jobs.send(DriverJob::Stop).unwrap();
@@ -807,13 +892,13 @@ mod tests {
 
     #[test]
     fn a_refused_job_keeps_the_driver() {
-        let d = FakeDriver::new(2, 0);
+        let d = FakeDriver::new(2);
         let open = Arc::default();
         let (inbox, rx) = mpsc::channel();
         let (jobs, thread) = spawn_with(opener(&d, &open), FAST, inbox);
         until(&rx, says_ready);
-        d.fail_set_endpoint(Some("busy"));
-        jobs.send(set(1, 1, true)).unwrap();
+        d.fail_jobs(Some("busy"));
+        jobs.send(create(1, 1)).unwrap();
         let seen = until(&rx, |m| done(m, 1));
         assert!(matches!(seen.last(), Some(Msg::DriverDone { result: Err(why), .. }) if why == "busy"));
         // Still connected through a few heartbeats.
@@ -821,8 +906,8 @@ mod tests {
         while let Ok(m) = rx.try_recv() {
             assert!(says_missing(&m).is_none(), "{m:?}");
         }
-        d.fail_set_endpoint(None);
-        jobs.send(set(2, 1, true)).unwrap();
+        d.fail_jobs(None);
+        jobs.send(create(2, 0)).unwrap();
         let seen = until(&rx, |m| done(m, 2));
         assert!(matches!(seen.last(), Some(Msg::DriverDone { result: Ok(()), .. })));
         jobs.send(DriverJob::Stop).unwrap();
@@ -831,7 +916,7 @@ mod tests {
 
     #[test]
     fn a_job_that_finds_the_driver_gone_fails_and_lets_go() {
-        let d = FakeDriver::new(2, 0);
+        let d = FakeDriver::new(2);
         let open = Arc::default();
         let (inbox, rx) = mpsc::channel();
         // A heartbeat too slow to notice first: the job does.
@@ -842,7 +927,7 @@ mod tests {
         let (jobs, thread) = spawn_with(opener(&d, &open), slow, inbox);
         until(&rx, says_ready);
         d.set_removed(true);
-        jobs.send(set(1, 1, true)).unwrap();
+        jobs.send(create(1, 1)).unwrap();
         let seen = until(&rx, |m| says_missing(m).is_some());
         assert!(seen.iter().any(|m| matches!(m, Msg::DriverDone { op: 1, result: Err(_) })));
         assert_eq!(open.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -858,7 +943,7 @@ mod tests {
                 let info = DriverInfo {
                     abi_version: 99,
                     driver_version: 0,
-                    endpoints: 0,
+                    max_endpoints: 0,
                     _reserved: 0,
                 };
                 out[..16].copy_from_slice(bytes_of(&info));

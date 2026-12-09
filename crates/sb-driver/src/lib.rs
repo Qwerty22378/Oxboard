@@ -67,6 +67,9 @@ mod clock;
 mod loopback;
 mod attach;
 mod stream_ioctl;
+mod ctl_device;
+mod control_ioctl;
+mod pool;
 mod pcm;
 
 pub struct DeviceContext {

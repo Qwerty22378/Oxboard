@@ -77,9 +77,14 @@ pub struct Observed {
     pub engine: EngineStatus,
     /// Clips with voices playing (from the engine's `ClipEnded` and our triggers, C3).
     pub playing: BTreeSet<ClipId>,
-    /// The driver, and its endpoint pool by id (C5).
+    /// The driver, and its endpoints by id (slot) (C5, D7).
     pub driver: DriverStatus,
     pub endpoints: BTreeMap<u32, PoolEndpoint>,
+    /// Endpoint slots the driver has: IDs are `0..driver_slots` (0 until it's connected).
+    pub driver_slots: u32,
+    /// The device instance path behind each Windows audio endpoint that has one (the
+    /// driver's endpoints do): how an endpoint is matched to its Windows device.
+    pub device_parents: BTreeMap<DeviceKey, String>,
     /// Whether Windows lets the controller pick an app's output (`IAudioPolicyConfigFactory`);
     /// `None` until the COM thread has looked.
     pub app_routing: Option<bool>,
@@ -134,13 +139,16 @@ pub struct Failed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolEndpoint {
-    /// Enabled in the driver (a disabled one doesn't exist for Windows or the engine).
+    /// It exists in the driver and isn't being removed.
     pub enabled: bool,
     /// `Render`: apps play into it and the engine reads it. `Capture`: a virtual mic.
     pub flow: Flow,
     pub name: String,
-    /// Its Windows endpoint, while enabled.
+    /// Its Windows endpoint, once Windows has built it. Derived from `instance` by
+    /// [`AppState::relink`] (left alone when `instance` is empty).
     pub device: Option<DeviceKey>,
+    /// The driver's device instance path for it (empty until it's ready).
+    pub instance: String,
 }
 
 impl Default for PoolEndpoint {
@@ -150,6 +158,7 @@ impl Default for PoolEndpoint {
             flow: Flow::Render,
             name: String::new(),
             device: None,
+            instance: String::new(),
         }
     }
 }
@@ -182,6 +191,8 @@ impl Default for Observed {
             playing: BTreeSet::new(),
             driver: DriverStatus::Unknown,
             endpoints: BTreeMap::new(),
+            driver_slots: 0,
+            device_parents: BTreeMap::new(),
             app_routing: None,
             loopbacks: BTreeMap::new(),
             failed: BTreeMap::new(),
@@ -245,6 +256,14 @@ pub enum Observation {
         devices: BTreeSet<DeviceKey>,
     },
     Driver(DriverStatus),
+    /// How many endpoint slots the driver has (on connecting).
+    DriverSlots(u32),
+    /// The device instance path behind a Windows audio endpoint (`None`: it has none, or it's
+    /// gone). Driver endpoints are matched to their Windows devices through it.
+    DeviceParent {
+        key: DeviceKey,
+        parent: Option<String>,
+    },
     /// Whether per-app routing works on this Windows.
     AppRouting(bool),
     /// Windows' default render devices, by role (all of them, whenever one changes).
@@ -341,6 +360,29 @@ impl AppState {
         }
     }
 
+    /// Match each driver endpoint to its Windows device (same instance path, same flow), and
+    /// keep the loopbacks they make true: a render endpoint is a Windows device whose sound
+    /// comes back in through the engine, for the loop check. Endpoints without an instance
+    /// path keep whatever device they were given.
+    pub fn relink(&mut self) {
+        let o = &mut self.observed;
+        for e in o.endpoints.values_mut().filter(|e| !e.instance.is_empty()) {
+            e.device = o
+                .device_parents
+                .iter()
+                .find(|(key, parent)| {
+                    parent.eq_ignore_ascii_case(&e.instance) && o.devices.get(*key).is_some_and(|d| d.flow == e.flow)
+                })
+                .map(|(key, _)| key.clone());
+        }
+        o.loopbacks.retain(|_, l| !matches!(l, Loopback::Endpoint(_)));
+        for (id, e) in &o.endpoints {
+            if let (true, Some(dev), Flow::Render) = (e.enabled, &e.device, e.flow) {
+                o.loopbacks.insert(dev.clone(), Loopback::Endpoint(*id));
+            }
+        }
+    }
+
     pub fn observe(&mut self, o: Observation) {
         match o {
             Observation::DeviceAdded { key, info } => {
@@ -352,10 +394,25 @@ impl AppState {
                 if self.observed.devices.insert(key.clone(), info).is_none() {
                     self.observed.failed.remove(&key);
                 }
+                // Its parent may have been reported first.
+                if self.observed.device_parents.contains_key(&key) {
+                    self.relink();
+                }
             }
             Observation::DeviceRemoved { key } => {
                 self.observed.devices.remove(&key);
                 self.observed.failed.remove(&key);
+                if self.observed.device_parents.remove(&key).is_some() {
+                    self.relink();
+                }
+            }
+            Observation::DriverSlots(n) => self.observed.driver_slots = n,
+            Observation::DeviceParent { key, parent } => {
+                match parent {
+                    Some(p) => self.observed.device_parents.insert(key, p),
+                    None => self.observed.device_parents.remove(&key),
+                };
+                self.relink();
             }
             Observation::SessionAdded { app, name, pid } => {
                 if let Some(known) = self.desired.known_apps.get_mut(&app) {
@@ -374,18 +431,11 @@ impl AppState {
                 }
             }
             Observation::Endpoint { id, state } => {
-                // An enabled render endpoint is a Windows device whose sound comes back in
-                // through the engine: a loopback, for the loop check.
-                self.observed.loopbacks.retain(|_, l| *l != Loopback::Endpoint(id));
                 match state {
-                    Some(e) => {
-                        if let (Some(dev), Flow::Render) = (&e.device, e.flow) {
-                            self.observed.loopbacks.insert(dev.clone(), Loopback::Endpoint(id));
-                        }
-                        self.observed.endpoints.insert(id, e)
-                    }
+                    Some(e) => self.observed.endpoints.insert(id, e),
                     None => self.observed.endpoints.remove(&id),
                 };
+                self.relink();
             }
             Observation::AppDevices { app, devices } => {
                 if let Some(s) = self.observed.sessions.get_mut(&app) {

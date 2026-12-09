@@ -4,8 +4,9 @@
 //! `Shutdown`, disconnects, or crashes (the pipe breaks). Exit code 0 for those, 1 if the
 //! handshake was refused, 2 if the mix thread died, 3 on bad arguments or pipe errors.
 //!
-//! `--fake-driver` serves the controller's fake pool through the user-mode `FakeDriver`:
-//! endpoints 1..=8 are apps playing tones (660 Hz, 770 Hz, ...), 9 and 10 virtual mics.
+//! `--fake-driver` serves the controller's fake driver through the user-mode `FakeDriver`:
+//! every slot (0..32) is an app playing a tone (660 Hz, 770 Hz, ...): the controller creates
+//! speaker endpoints for routed apps and the system input there.
 //! `--driver` serves virtual endpoints through the real driver (`\\.\SoundboardStream`,
 //! D6): endpoint IDs are the driver's. Needs elevation (the device's SDDL).
 
@@ -58,23 +59,17 @@ mod win {
             master: Option<&str>,
         ) -> Result<Started<WasapiEndpoints>, String> {
             let started = if self.fake_driver {
-                // The controller's `--fake-driver` pool: apps play into 1..=8 (each a tone,
-                // 660 Hz and up), 9 and 10 are virtual mics.
+                // The controller's `--fake-driver`: it creates speakers (apps play into them),
+                // in any slot. Each slot's "app" plays a tone, 660 Hz and up.
                 let app = |id: u32| FakeEndpoint {
                     id,
                     direction: Direction::FromApps,
                     period_frames: 480,
                     ppm: 0.0,
-                    tone_hz: 660.0 + 110.0 * f64::from(id - 1),
+                    tone_hz: 660.0 + 110.0 * f64::from(id % 8),
                 };
-                let mic = |id| FakeEndpoint {
-                    id,
-                    direction: Direction::ToApps,
-                    period_frames: 480,
-                    ppm: 0.0,
-                    tone_hz: 0.0,
-                };
-                let driver = FakeDriver::new((1..=8).map(app).chain([mic(9), mic(10)]).collect());
+                let slots = sb_ring::control::MAX_ENDPOINTS as u32;
+                let driver = FakeDriver::new((0..slots).map(app).collect());
                 start_wasapi_with_driver(block, tables, master, Box::new(driver))
             } else if self.driver {
                 let link = IoctlDriver::open()?;

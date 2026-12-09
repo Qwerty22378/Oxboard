@@ -2,7 +2,7 @@
 //! device, through which the engine attaches its rings (driver notes, "Control devices",
 //! spike 2). ACX owns the root device's request dispatch, so user mode never talks to that.
 //!
-//! - SYSTEM and Administrators only (`STREAM_SDDL`): it hands out kernel-locked memory and
+//! - SYSTEM and Administrators only (ctl_device.rs): it hands out kernel-locked memory and
 //!   kernel-signaled events. Exclusive: one engine host at a time.
 //! - `IOCTL_SB_ATTACH_BUFFER` starts in `EvtIoInCallerContext`, in the engine's thread and
 //!   process: that's where its event handle means something, so the input is read and the
@@ -20,6 +20,7 @@
 //! deleted in the root's cleanup callback; without that delete the driver can't unload.
 
 use core::ptr::{self, null_mut};
+use core::sync::atomic::AtomicBool;
 
 use sb_ring::ioctl::{AttachBuffer, Detach, Direction, IOCTL_SB_ATTACH_BUFFER, IOCTL_SB_DETACH};
 use sb_ring::{Consumer, Producer};
@@ -29,21 +30,17 @@ use wdk_sys::{
     ntddk::{MmMapLockedPagesSpecifyCache, ObReferenceObjectByHandle},
     EVENT_MODIFY_STATE, HANDLE, MdlMappingNoExecute, NTSTATUS, PMDL, POBJECT_TYPE, PVOID,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_NOT_FOUND,
-    STATUS_PENDING, STATUS_SUCCESS, WDFDEVICE, WDFDRIVER, WDFFILEOBJECT, WDFQUEUE, WDFREQUEST,
-    WDF_NO_OBJECT_ATTRIBUTES, _MEMORY_CACHING_TYPE, _MM_PAGE_PRIORITY, _WDF_EXECUTION_LEVEL,
-    _WDF_REQUEST_TYPE, _WDF_TRI_STATE,
+    STATUS_PENDING, STATUS_SUCCESS, WDFDEVICE, WDFFILEOBJECT, WDFQUEUE, WDFREQUEST, _MEMORY_CACHING_TYPE,
+    _MM_PAGE_PRIORITY, _WDF_REQUEST_TYPE,
 };
 
 use crate::attach::{
-    self, MAX_ENDPOINTS, RequestContext, RingSide, TABLE, direction_from_u32, flow_of, slot_index,
+    self, MAX_ENDPOINTS, RequestContext, RingSide, direction_from_u32, flow_of, slot_index,
 };
+use crate::ctl_device;
+use crate::pool::POOL;
 use crate::endpoint::EndpointContext;
-use crate::ustr::OwnedUnicode;
 use crate::{wdf_context, wdf_init};
-
-/// SYSTEM (the service) and Administrators (dev and test tools) only. Never Everyone: whoever
-/// holds this device gets kernel-locked memory and kernel-signaled events.
-const STREAM_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
 unsafe extern "C" {
     /// The import-table slot of ntoskrnl's `ExEventObjectType` (a `POBJECT_TYPE *` variable).
@@ -59,146 +56,19 @@ fn event_object_type() -> POBJECT_TYPE {
     unsafe { **IMP_EX_EVENT_OBJECT_TYPE }
 }
 
-/// Create the stream device. A failure is logged and leaves the root without one (the
-/// engine then can't attach); a name collision means a second root device instance.
-pub fn create(driver: WDFDRIVER) -> Option<WDFDEVICE> {
-    match create_inner(driver) {
-        Ok(device) => {
-            println!("soundboard-vad: stream device {} ready", sb_ring::ioctl::STREAM_PATH);
-            Some(device)
-        }
-        Err(status) => {
-            // A collision repeats every second while the previous root's device lingers:
-            // say it once.
-            static SAID_COLLISION: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-            let collision = status == wdk_sys::STATUS_OBJECT_NAME_COLLISION;
-            if !collision || !SAID_COLLISION.swap(true, core::sync::atomic::Ordering::Relaxed) {
-                println!("soundboard-vad: stream device not created: {status:#010x} (retrying)");
-            }
-            None
-        }
-    }
-}
+/// How the root builds this device (ctl_device.rs).
+pub const SPEC: ctl_device::Spec = ctl_device::Spec {
+    what: "stream",
+    nt_name: sb_ring::ioctl::STREAM_NT_NAME,
+    link: sb_ring::ioctl::STREAM_LINK,
+    device_control: Some(evt_io_device_control),
+    in_caller_context: Some(evt_in_caller_context),
+    file_cleanup: Some(evt_file_cleanup),
+    request_context: true,
+};
 
-fn create_inner(driver: WDFDRIVER) -> Result<WDFDEVICE, NTSTATUS> {
-    let (Some(sddl), Some(name), Some(link)) = (
-        OwnedUnicode::new(STREAM_SDDL),
-        OwnedUnicode::new(sb_ring::ioctl::STREAM_NT_NAME),
-        OwnedUnicode::new(sb_ring::ioctl::STREAM_LINK),
-    ) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
-    let sddl = sddl.as_unicode();
-    let name = name.as_unicode();
-    let link = link.as_unicode();
-
-    // SAFETY: `driver` is our live driver object; `sddl` outlives the call.
-    let init = unsafe { call_unsafe_wdf_function_binding!(WdfControlDeviceInitAllocate, driver, &sddl) };
-    if init.is_null() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
-    // Until WdfDeviceCreate succeeds we own `init`, and free it on any failure.
-    let free_init = |status: NTSTATUS| {
-        // SAFETY: `init` came from WdfControlDeviceInitAllocate and wasn't consumed.
-        unsafe { call_unsafe_wdf_function_binding!(WdfDeviceInitFree, init) };
-        status
-    };
-
-    // SAFETY: `init` is live; `name` outlives the call.
-    let status = unsafe { call_unsafe_wdf_function_binding!(WdfDeviceInitAssignName, init, &name) };
-    if !nt_success(status) {
-        return Err(free_init(status));
-    }
-    // SAFETY: `init` is live. One open handle at a time: one engine host.
-    unsafe { call_unsafe_wdf_function_binding!(WdfDeviceInitSetExclusive, init, 1) };
-    // SAFETY: as above; the callback is a 'static fn.
-    unsafe {
-        call_unsafe_wdf_function_binding!(WdfDeviceInitSetIoInCallerContextCallback, init, Some(evt_in_caller_context));
-    }
-    let mut file_cfg = wdf_init::fileobject_config(None, None, Some(evt_file_cleanup));
-    // SAFETY: `init` is live; `file_cfg` is initialized (WDF copies it).
-    unsafe {
-        call_unsafe_wdf_function_binding!(
-            WdfDeviceInitSetFileObjectConfig,
-            init,
-            &mut file_cfg,
-            WDF_NO_OBJECT_ATTRIBUTES
-        );
-    }
-    let mut request_attrs = wdf_context::attributes::<RequestContext>();
-    // SAFETY: as above.
-    unsafe { call_unsafe_wdf_function_binding!(WdfDeviceInitSetRequestAttributes, init, &mut request_attrs) };
-
-    let mut attrs = wdf_init::object_attributes();
-    // Its callbacks (queue, file cleanup) run at PASSIVE_LEVEL.
-    attrs.ExecutionLevel = _WDF_EXECUTION_LEVEL::WdfExecutionLevelPassive;
-    let mut init_in_out = init;
-    let mut device: WDFDEVICE = null_mut();
-    // SAFETY: `init_in_out` is our unconsumed init; `attrs` is initialized; `device` is a
-    // valid out-slot.
-    let status = unsafe {
-        call_unsafe_wdf_function_binding!(WdfDeviceCreate, &mut init_in_out, &mut attrs, &mut device)
-    };
-    if !nt_success(status) {
-        // A control device's init isn't freed by a failed WdfDeviceCreate.
-        return Err(free_init(status));
-    }
-
-    // From here on we own `device`: delete it on failure.
-    let fail = |status: NTSTATUS| {
-        delete(device);
-        status
-    };
-    // SAFETY: `device` is live; `link` outlives the call.
-    let status = unsafe { call_unsafe_wdf_function_binding!(WdfDeviceCreateSymbolicLink, device, &link) };
-    if !nt_success(status) {
-        return Err(fail(status));
-    }
-
-    let mut queue_cfg = wdf_init::io_queue_config_default_parallel();
-    queue_cfg.PowerManaged = _WDF_TRI_STATE::WdfFalse; // a control device has no power states
-    queue_cfg.EvtIoDeviceControl = Some(evt_io_device_control);
-    let mut queue: WDFQUEUE = null_mut();
-    // SAFETY: `device` is live; `queue_cfg` is initialized; `queue` is a valid out-slot.
-    let status = unsafe {
-        call_unsafe_wdf_function_binding!(WdfIoQueueCreate, device, &mut queue_cfg, WDF_NO_OBJECT_ATTRIBUTES, &mut queue)
-    };
-    if !nt_success(status) {
-        return Err(fail(status));
-    }
-
-    // SAFETY: `device` is a fully set-up control device.
-    unsafe { call_unsafe_wdf_function_binding!(WdfControlFinishInitializing, device) };
-    Ok(device)
-}
-
-/// Delete the stream device (the root's cleanup callback, at PASSIVE_LEVEL). If the engine
-/// still has it open, it lingers until the handle closes, and so does the driver.
-pub fn delete(device: WDFDEVICE) {
-    // SAFETY: `device` is our control device, deleted once.
-    unsafe { call_unsafe_wdf_function_binding!(WdfObjectDelete, device.cast()) };
-}
-
-/// Fail queued and future queued requests (the root is going away). ATTACHes don't use the
-/// queue: by then their endpoints are gone, so they fail with STATUS_NOT_FOUND.
-pub fn purge(device: WDFDEVICE) {
-    // SAFETY: `device` is our live control device.
-    let queue = unsafe { call_unsafe_wdf_function_binding!(WdfDeviceGetDefaultQueue, device) };
-    if !queue.is_null() {
-        // SAFETY: `queue` is its live default queue; we're at PASSIVE_LEVEL.
-        unsafe { call_unsafe_wdf_function_binding!(WdfIoQueuePurgeSynchronously, queue) };
-    }
-}
-
-/// Accept requests again (the root restarted without being removed).
-pub fn resume(device: WDFDEVICE) {
-    // SAFETY: `device` is our live control device.
-    let queue = unsafe { call_unsafe_wdf_function_binding!(WdfDeviceGetDefaultQueue, device) };
-    if !queue.is_null() {
-        // SAFETY: `queue` is its live default queue.
-        unsafe { call_unsafe_wdf_function_binding!(WdfIoQueueStart, queue) };
-    }
-}
+/// A name collision was logged already (see `ctl_device::create`).
+pub static SAID_COLLISION: AtomicBool = AtomicBool::new(false);
 
 /// EvtIoInCallerContext: in the engine's thread. ATTACH_BUFFER takes what only makes sense
 /// here (its event handle), then every request goes to the queue.
@@ -335,12 +205,12 @@ fn attach_from_queue(request: WDFREQUEST) -> NTSTATUS {
     // SAFETY: `request` is live.
     let file = unsafe { call_unsafe_wdf_function_binding!(WdfRequestGetFileObject, request) };
     let rc_ptr: *mut RequestContext = rc;
-    let status = TABLE.locked(|children| {
-        let child = children[endpoint_id];
-        if child.is_null() {
+    let status = POOL.locked(|slots| {
+        // Not while it's being created without a child yet, or removed.
+        let Some(child) = slots[endpoint_id].live_child() else {
             return STATUS_NOT_FOUND;
-        }
-        // SAFETY: registered children are alive while registered (we hold the table lock).
+        };
+        // SAFETY: a slot's child is alive while set (we hold the pool lock).
         let ep = unsafe { &*wdf_context::get::<EndpointContext, _>(child) };
         let flow = flow_of(direction);
         if !ep.kind.has(flow) {
@@ -444,12 +314,13 @@ fn detach_request(request: WDFREQUEST) -> NTSTATUS {
     };
     // SAFETY: `request` is live.
     let file = unsafe { call_unsafe_wdf_function_binding!(WdfRequestGetFileObject, request) };
-    let held = TABLE.locked(|children| {
-        let child = *children.get(input.endpoint_id as usize)?;
+    let held = POOL.locked(|slots| {
+        // Any slot with a child, even one being removed: its attachment is still ours to end.
+        let child = slots.get(input.endpoint_id as usize)?.child;
         if child.is_null() {
             return None;
         }
-        // SAFETY: registered children are alive (table lock held).
+        // SAFETY: a slot's child is alive while set (pool lock held).
         let ep = unsafe { &*wdf_context::get::<EndpointContext, _>(child) };
         ep.attach[slot_index(flow_of(direction))].take_if_file(file)
     });
@@ -467,9 +338,9 @@ fn detach_request(request: WDFREQUEST) -> NTSTATUS {
 extern "C" fn evt_file_cleanup(file: WDFFILEOBJECT) {
     let mut taken = [null_mut(); MAX_ENDPOINTS * 2];
     let mut n = 0;
-    TABLE.locked(|children| {
-        for &child in children.iter().filter(|c| !c.is_null()) {
-            // SAFETY: registered children are alive (table lock held).
+    POOL.locked(|slots| {
+        for child in slots.iter().map(|s| s.child).filter(|c| !c.is_null()) {
+            // SAFETY: a slot's child is alive while set (pool lock held).
             let ep = unsafe { &*wdf_context::get::<EndpointContext, _>(child) };
             for slot in &ep.attach {
                 if let Some(request) = slot.take_if_file(file) {

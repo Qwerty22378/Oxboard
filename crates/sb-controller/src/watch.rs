@@ -54,6 +54,9 @@ pub struct SeenDevice {
     pub flow: Flow,
     /// The adapter's name (`PKEY_DeviceInterface_FriendlyName`), e.g. "VB-Audio Virtual Cable".
     pub adapter: String,
+    /// The device instance path of the device behind the endpoint (the soundboard driver's
+    /// endpoints are matched to it), if Windows says.
+    pub parent: Option<String>,
 }
 
 /// One audio session on a render device.
@@ -134,6 +137,14 @@ pub fn changes(old: &World, new: &World, levels: &mut Levels) -> Vec<Observation
     let mut out = Vec::new();
     for key in old.devices.keys().filter(|k| !new.devices.contains_key(*k)) {
         out.push(Observation::DeviceRemoved { key: key.clone() });
+    }
+    for (key, d) in &new.devices {
+        if old.devices.get(key).map(|o| &o.parent) != Some(&d.parent) && (d.parent.is_some() || old.devices.contains_key(key)) {
+            out.push(Observation::DeviceParent {
+                key: key.clone(),
+                parent: d.parent.clone(),
+            });
+        }
     }
     for (key, d) in &new.devices {
         if old
@@ -277,6 +288,16 @@ pub fn session_exe(identifier: &str) -> Option<&str> {
 }
 
 /// A session's display name is often empty, or a resource reference (`@%SystemRoot%\...`).
+/// An endpoint's device-instance property (`{1}.SOUNDBOARD\\SPEAKER\\1&...&0`) to the
+/// instance path behind it (`SOUNDBOARD\\SPEAKER\\1&...&0`).
+pub fn parent_instance(v: &str) -> Option<String> {
+    let path = match v.split_once("}.") {
+        Some((prefix, rest)) if prefix.starts_with('{') => rest,
+        _ => v,
+    };
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
 pub fn usable_display_name(name: &str) -> Option<&str> {
     let n = name.trim();
     (!n.is_empty() && !n.starts_with('@')).then_some(n)
@@ -293,6 +314,7 @@ mod tests {
                 name: format!("{name} ({adapter})"),
                 flow,
                 adapter: adapter.into(),
+                parent: None,
             },
         )
     }
@@ -528,5 +550,26 @@ mod tests {
         assert_eq!(device_of_policy_path(&path), Some(spk));
         assert_eq!(device_of_policy_path(""), None);
         assert!(!is_ours(r"C:\Games\sb-engine-host-clone.exe"));
+    }
+
+    #[test]
+    fn a_device_s_parent_instance_is_reported_and_parsed() {
+        let path = r"SOUNDBOARD\SPEAKER\1&5B0A1D&0&0";
+        assert_eq!(parent_instance(&format!("{{1}}.{path}")).as_deref(), Some(path));
+        assert_eq!(parent_instance("PLAIN").as_deref(), Some("PLAIN"));
+        assert_eq!(parent_instance(""), None);
+
+        let mut levels = Levels::default();
+        let (key, mut d) = dev("Speakers", Flow::Render, "Soundboard");
+        d.parent = Some(path.into());
+        let mut new = World::default();
+        new.devices.insert(key.clone(), d);
+        let out = changes(&World::default(), &new, &mut levels);
+        assert!(out.contains(&Observation::DeviceParent {
+            key: key.clone(),
+            parent: Some(path.into()),
+        }));
+        // Unchanged: nothing more.
+        assert!(!changes(&new, &new, &mut levels).iter().any(|o| matches!(o, Observation::DeviceParent { .. })));
     }
 }

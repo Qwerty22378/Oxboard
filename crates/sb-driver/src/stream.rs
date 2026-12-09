@@ -6,9 +6,9 @@
 //!
 //! Where the audio goes: if the engine has attached a ring to this half of the endpoint
 //! (attach.rs), into or out of that ring, and the engine's event is signaled each pass.
-//! Otherwise the fallback: a speaker's render audio is dropped, a mic records silence, and
-//! a cable loops its render audio into its capture side through the child's
-//! [`LoopbackRing`](crate::endpoint::LoopbackRing).
+//! Otherwise the fallback the controller set for the endpoint: silence (render audio
+//! dropped, capture silent), or for a cable, loopback: its render audio comes out of its
+//! capture side through the child's [`LoopbackRing`](crate::endpoint::LoopbackRing).
 //!
 //! Concurrency: the timer runs at DISPATCH_LEVEL while ACX calls the other callbacks
 //! at PASSIVE_LEVEL, so what they share is reached through `&StreamContext` only:
@@ -705,9 +705,9 @@ const FRAME_BYTES: usize = size_of::<PcmFrame>();
 /// One completed packet's audio, at DISPATCH_LEVEL. If the engine has attached this half of
 /// the endpoint, its ring: render converts the packet to f32 frames into it, capture fills
 /// the packet from it (silence on underrun), and the engine's event is signaled. Otherwise
-/// the fallback:
-/// - render: into a cable's loopback, or dropped (a speaker);
-/// - capture: from a cable's loopback, or silence (a mic).
+/// the fallback the controller set (`EndpointContext::fallback`):
+/// - render: into a cable's loopback (a cable set to loopback), or dropped;
+/// - capture: from a cable's loopback (likewise), or silence.
 fn move_packet(ctx: &StreamContext, packet: u64) {
     // `packet_count` is checked non-zero by the caller; the index is < MAX_PACKET_COUNT.
     let index = (packet % u64::from(ctx.packet_count)) as usize;
@@ -753,8 +753,10 @@ fn move_packet(ctx: &StreamContext, packet: u64) {
         return;
     }
 
+    // The fallback the controller chose: a cable's loopback only if it asked for it.
+    let loop_back = ep.fallback.load(Ordering::Acquire) == sb_ring::control::FALLBACK_LOOPBACK;
     // SAFETY: the ring lives until the child is destroyed, after its streams.
-    let ring = unsafe { ep.loopback.as_ref() };
+    let ring = unsafe { ep.loopback.as_ref() }.filter(|_| loop_back);
     match (ctx.flow, ring) {
         (Flow::Render, Some(ring)) => ring.with(|r| {
             // SAFETY: see above.

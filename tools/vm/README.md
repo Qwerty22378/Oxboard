@@ -30,6 +30,8 @@ tools/vm/lsp-sync.sh                                # copy the WDK/ACX bindings 
 tools/vm/audio-test.sh [--capture ..] [--render ..] # record an endpoint while playing a tone into another (levels, dropouts)
 tools/vm/driver-probe.sh --hostile                  # D6: bad requests, cancel, detach, close: each must be refused/handled
 tools/vm/driver-probe.sh --from 2 --to 1            # D6: attach engine rings (elevated); add --tamper / --abandon
+tools/vm/control-probe.sh --hostile                 # D7: bad requests, then create/ready/destroy a speaker
+tools/vm/control-probe.sh create cable "X" --id 2 --loopback   # D7: endpoints by hand (list, destroy, fallback, wait)
 ```
 `deploy-driver.sh` reverts the target to its baseline first (so a BSOD never costs anything), trusts the
 package's test cert, installs with `pnputil`, creates the device with `devgen`, and prints device status and recent errors.
@@ -79,7 +81,8 @@ Other commands: `vm.sh status | start | stop | ssh <role> [cmd] | view <role> | 
 - **The target's firmware variables aren't part of the baseline.** Only the disk reverts, which is fine for driver installs.
 - **No guest internet?** Docker's firewall rules can block libvirt NAT. Check with `vm.sh ssh build 'Test-Connection 1.1.1.1 -Count 1'`.
 
-Audio *content* doesn't survive session 0 (everything over SSH): capture streams deliver
+Nothing exists at boot (D7): create endpoints with `control-probe.sh` before `driver-probe.sh`
+(its examples assume 0 = speaker, 1 = mic, 2 = cable). Audio *content* doesn't survive session 0 (everything over SSH): capture streams deliver
 silence flagged SILENT, and render data reaches the driver as zeros. Timing, frame counts and
 lifetime can be tested over SSH; to hear or measure actual audio, run the same tools from a
 logged-in session on sb-target's console.

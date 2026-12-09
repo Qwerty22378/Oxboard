@@ -239,6 +239,7 @@ impl Watcher {
                         name: prop(&PKEY_Device_FriendlyName)?,
                         flow,
                         adapter: prop(&PKEY_DeviceInterface_FriendlyName).unwrap_or_default(),
+                        parent: prop(&PKEY_ENDPOINT_DEVICE_INSTANCE).ok().and_then(|v| watch::parent_instance(&v)),
                     },
                 ))
             })();
@@ -512,6 +513,14 @@ impl DeviceEvents {
         });
     }
 }
+
+/// The endpoint's device instance, `{b3f8fa53-0004-438e-9003-51a46e139bfc},2`: reads
+/// `{1}.<instance path>` (driver notes, spike 3). How the soundboard driver's endpoints are
+/// matched to their Windows devices.
+const PKEY_ENDPOINT_DEVICE_INSTANCE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc),
+    pid: 2,
+};
 
 impl IMMNotificationClient_Impl for DeviceEvents_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {

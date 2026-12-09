@@ -105,8 +105,15 @@ fn change(state: &mut AppState, cmd: Command) -> Outcome {
             state.desired.system_input = Some(SystemInput::Device(key));
         }
         Command::SetSystemInput(Some(SystemInput::Endpoint(id))) => {
-            if !state.observed.endpoints.contains_key(&id) {
+            // An existing endpoint, or a slot the driver has: routing's sync creates it.
+            if !state.observed.endpoints.contains_key(&id) && id >= state.observed.driver_slots {
                 return Err(not_found(format!("no driver endpoint {id}")));
+            }
+            if state.desired.app_endpoints.values().any(|e| *e == id) {
+                return Err(ErrorInfo::new(
+                    ErrorKind::Invalid,
+                    format!("driver endpoint {id} is an app's"),
+                ));
             }
             state.desired.system_input = Some(SystemInput::Endpoint(id));
         }

@@ -1,6 +1,7 @@
 //! Milestone D6: exercise the real driver's data plane (`\\.\SoundboardStream`) from user mode.
-//! Run elevated on the test machine, with the driver's scaffold endpoints present
-//! (0 = speaker, 1 = mic, 2 = cable).
+//! Run elevated on the test machine, with these endpoints created first (nothing exists at
+//! boot since D7): 0 = speaker, 1 = mic, 2 = cable, e.g. with `tools/vm/control-probe.sh
+//! create speaker S --id 0`, `... mic M --id 1`, `... cable C --id 2`.
 //!
 //!   driver_probe [--from ID] [--to ID] [--seconds N] [--tamper] [--abandon]
 //!   driver_probe --hostile

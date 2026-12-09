@@ -9,14 +9,19 @@
 //!   device: any failure must call WdfObjectDelete(child).
 
 use alloc::format;
-use core::{cell::UnsafeCell, mem::size_of, ptr::null_mut};
+use core::{
+    cell::UnsafeCell,
+    mem::size_of,
+    ptr::null_mut,
+    sync::atomic::AtomicU32,
+};
 
 use wdk::{nt_success, println};
 use wdk_sys::{
     call_unsafe_wdf_function_binding,
     ntddk::{
-        ExAllocatePool2, ExFreePoolWithTag, IoSetDevicePropertyData, KeAcquireSpinLockRaiseToDpc,
-        KeReleaseSpinLock,
+        ExAllocatePool2, ExFreePoolWithTag, IoGetDevicePropertyData, IoSetDevicePropertyData,
+        KeAcquireSpinLockRaiseToDpc, KeReleaseSpinLock,
     },
     DEVPROPKEY, GUID, KSPIN_LOCK, NTSTATUS, POOL_FLAG_NON_PAGED, PWDFDEVICE_INIT,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, WDFCMRESLIST, WDFDEVICE,
@@ -26,9 +31,10 @@ use wdk_sys::{
 use crate::{
     acx::{ACXCIRCUIT, _ACX_DEVICEINIT_CONFIG_FLAGS},
     acx_call,
-    attach::{self, AttachSlot, TABLE},
+    attach::{self, AttachSlot},
     circuit::{self, Flow},
     loopback::Ring,
+    pool::POOL,
     ustr::OwnedUnicode,
     wdf_context, wdf_init,
 };
@@ -59,6 +65,16 @@ impl EndpointKind {
         }
     }
 
+    /// From the control ABI's `KIND_*`.
+    pub const fn from_control(kind: u32) -> Option<Self> {
+        match kind {
+            sb_ring::control::KIND_SPEAKER => Some(EndpointKind::Speaker),
+            sb_ring::control::KIND_MIC => Some(EndpointKind::Mic),
+            sb_ring::control::KIND_CABLE => Some(EndpointKind::Cable),
+            _ => None,
+        }
+    }
+
     pub const fn has(self, flow: Flow) -> bool {
         matches!(
             (self, flow),
@@ -83,6 +99,9 @@ pub struct EndpointContext {
     pub loopback: *mut LoopbackRing,
     /// The engine's attachments, by `attach::slot_index`: render half, capture half.
     pub attach: [AttachSlot; 2],
+    /// `sb_ring::control::FALLBACK_*`: what the timer pass does with no engine attached.
+    /// Loopback only for cables (checked by the control device). Changeable while running.
+    pub fallback: AtomicU32,
     /// UTF-16, NUL-terminated (the buffer is one longer than NAME_MAX).
     pub name: [u16; NAME_MAX + 1],
 }
@@ -148,10 +167,10 @@ const CHILD_LOCATION: &str = "Soundboard virtual audio";
 const LOCALE_EN_US: u32 = 0x409;
 
 
-/// Create one endpoint device of `kind` under `root`, in `slot`, shown as `name`.
-/// Slots are shared by all kinds, so instance IDs stay unique among the root's
-/// children. Must run at PASSIVE_LEVEL.
-pub fn create_endpoint(root: WDFDEVICE, slot: u32, kind: EndpointKind, name: &str) -> NTSTATUS {
+/// Create one endpoint device of `kind` under `root`, in `slot` (reserved in the pool by the
+/// caller), shown as `name`, with `fallback`. Slots are shared by all kinds, so instance IDs
+/// stay unique among the root's children. Must run at PASSIVE_LEVEL.
+pub fn create_endpoint(root: WDFDEVICE, slot: u32, kind: EndpointKind, name: &str, fallback: u32) -> NTSTATUS {
     // Checked up front so nothing has to be undone for a bad name.
     if name.is_empty() || name.encode_utf16().count() > NAME_MAX {
         return STATUS_INVALID_PARAMETER;
@@ -193,7 +212,7 @@ pub fn create_endpoint(root: WDFDEVICE, slot: u32, kind: EndpointKind, name: &st
     }
 
     // j-k. Error path 2: WDF owns the init, we own `child`.
-    let status = attach_child(root, child, slot, kind, name);
+    let status = attach_child(root, child, slot, kind, name, fallback);
     if !nt_success(status) {
         println!("soundboard-vad: attaching child failed {status:#010x}");
         delete_device(child);
@@ -277,7 +296,14 @@ fn configure_child_init(init: PWDFDEVICE_INIT, slot: u32, kind: EndpointKind, na
 }
 
 /// Steps j-k. Any failure here is cleaned up by the caller with WdfObjectDelete.
-fn attach_child(root: WDFDEVICE, child: WDFDEVICE, slot: u32, kind: EndpointKind, name: &str) -> NTSTATUS {
+fn attach_child(
+    root: WDFDEVICE,
+    child: WDFDEVICE,
+    slot: u32,
+    kind: EndpointKind,
+    name: &str,
+    fallback: u32,
+) -> NTSTATUS {
     // Fill the context before anything can start the child.
     let mut name_buf = [0u16; NAME_MAX + 1];
     // Length checked in create_endpoint; the last element stays 0 (the NUL).
@@ -309,13 +335,15 @@ fn attach_child(root: WDFDEVICE, child: WDFDEVICE, slot: u32, kind: EndpointKind
             kind,
             loopback,
             attach: [AttachSlot::new(), AttachSlot::new()],
+            fallback: AtomicU32::new(fallback),
             name: name_buf,
         });
     }
 
-    // The engine names endpoints by ID (= slot until D7). Unregistered in the cleanup
-    // callback, which also runs if anything below fails (error path 2 deletes the child).
-    check!("register endpoint", TABLE.register(slot, child));
+    // The slot (reserved by CREATE_ENDPOINT) gets its child: from now on the engine can find
+    // it. Freed in the cleanup callback, which also runs if anything below fails (error
+    // path 2 deletes the child).
+    check!("register endpoint", POOL.set_child(slot, child));
 
     // j.
     let mut acx_cfg = wdf_init::acx_device_config();
@@ -382,7 +410,69 @@ extern "C" fn evt_child_prepare_hardware(
             }
         }
     }
+
+    // 4. READY in the pool, with the instance path the controller matches Windows' new
+    // audio endpoint to.
+    let instance = instance_path(device);
+    POOL.mark_ready(slot, device, &instance);
     STATUS_SUCCESS
+}
+
+/// DEVPKEY_Device_InstanceId {78c34fc8-104a-4aca-9ea4-524d52996e57}, 256.
+const DEVPKEY_DEVICE_INSTANCE_ID: DEVPROPKEY = DEVPROPKEY {
+    fmtid: GUID {
+        Data1: 0x78c3_4fc8,
+        Data2: 0x104a,
+        Data3: 0x4aca,
+        Data4: [0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57],
+    },
+    pid: 256,
+};
+
+/// The child's device instance path (e.g. `SOUNDBOARD\SPEAKER\1&1272F71A&0&0`),
+/// NUL-terminated; empty if Windows won't say. At PASSIVE_LEVEL, once PnP knows the device.
+fn instance_path(device: WDFDEVICE) -> [u16; sb_ring::control::INSTANCE_TEXT] {
+    let mut buf = [0u16; sb_ring::control::INSTANCE_TEXT];
+    // SAFETY: `device` is a live WDF device.
+    let pdo = unsafe { call_unsafe_wdf_function_binding!(WdfDeviceWdmGetDeviceObject, device) };
+    let mut required = 0u32;
+    let mut ty = 0u32;
+    // Leave the last unit for the NUL whatever Windows writes.
+    let size = ((buf.len() - 1) * 2) as u32;
+    // SAFETY: `pdo` is this child's PDO, known to PnP (we're in its PrepareHardware, at
+    // PASSIVE_LEVEL); `buf` holds `size` bytes; the out-params are valid.
+    let status = unsafe {
+        IoGetDevicePropertyData(
+            pdo,
+            &DEVPKEY_DEVICE_INSTANCE_ID,
+            LOCALE_NEUTRAL,
+            0,
+            size,
+            buf.as_mut_ptr().cast(),
+            &mut required,
+            &mut ty,
+        )
+    };
+    if !nt_success(status) || ty != DEVPROP_TYPE_STRING {
+        println!("soundboard-vad: instance path not available {status:#010x}");
+        return [0; sb_ring::control::INSTANCE_TEXT];
+    }
+    *buf.last_mut().unwrap_or(&mut 0) = 0;
+    buf
+}
+
+/// Remove an endpoint child (DESTROY_ENDPOINT), at PASSIVE_LEVEL. Returns at once; ACX then
+/// pauses its streams, their ReleaseHardware ends the engine's attachments, and the child's
+/// cleanup frees its slot (spike 3).
+pub fn destroy_endpoint(root: WDFDEVICE, child: WDFDEVICE) -> NTSTATUS {
+    let remove = acx_fn!(AcxDeviceRemoveCircuitDeviceTableIndex as PFN_ACXDEVICEREMOVECIRCUITDEVICE);
+    // SAFETY: `root` and `child` are live (the caller holds a reference on `child`); the
+    // child was added with AcxDeviceAddCircuitDevice; we're at PASSIVE_LEVEL.
+    let status = unsafe { remove(acx_call::globals(), root, child) };
+    if !nt_success(status) {
+        println!("soundboard-vad: AcxDeviceRemoveCircuitDevice failed {status:#010x}");
+    }
+    status
 }
 
 /// Child ReleaseHardware: remove the circuits and forget the handles at once.
@@ -445,7 +535,7 @@ extern "C" fn evt_child_cleanup(object: WDFOBJECT) {
     let ctx: *mut EndpointContext = unsafe { wdf_context::get(object) };
     // SAFETY: `ctx` is valid during cleanup.
     let slot = unsafe { (*ctx).slot };
-    TABLE.unregister(slot, object.cast());
+    POOL.unregister(slot, object.cast());
     // SAFETY: as above.
     attach::detach_all(unsafe { &*ctx }, wdk_sys::STATUS_DEVICE_REMOVED);
 }

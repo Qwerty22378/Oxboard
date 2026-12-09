@@ -3,20 +3,23 @@
 //! Routing an app touches three systems, so `Command::RouteApp` is a small state machine
 //! in the actor, advanced by worker results (see `Controller Notes` → Multi-step commands):
 //!
-//! 1. **Pick** a free render endpoint of the pool (one per app) and reserve it.
-//! 2. **Enable** it in the driver, named after the app (driver worker).
+//! 1. **Pick** a free endpoint slot of the driver (one per app) and reserve it.
+//! 2. **Create** a speaker endpoint in it, named after the app (driver worker). Windows
+//!    builds its audio endpoint a moment later; the state links it by instance path.
 //! 3. **Point** the app's running processes at its Windows endpoint, their per-app default
 //!    output (COM thread, `IAudioPolicyConfigFactory`). Skipped if the app isn't running:
 //!    that happens when it starts.
 //! 4. **Commit** to desired state; the next graph reads the endpoint into the outputs.
 //!
-//! A step that fails undoes the ones before it (step 3 failing disables the endpoint again)
+//! A step that fails undoes the ones before it (step 3 failing destroys the endpoint again)
 //! and the command fails with the reason; desired state only changes at the commit. Sending
-//! an app back to the Windows default runs the other way: point it back, disable, commit.
+//! an app back to the Windows default runs the other way: point it back, destroy, commit.
 //!
-//! Afterwards [`Routing::sync`] keeps it true: an app routed while it wasn't running is
-//! pointed at its endpoint when its processes appear, and an endpoint the driver lost (a
-//! driver restart) is enabled again.
+//! Afterwards [`Routing::sync`] keeps it true: an app routed while it wasn't running (or
+//! whose Windows endpoint wasn't built yet) is pointed at its endpoint when both are there;
+//! an endpoint the driver lost (a driver restart) is created again in the same slot, so it
+//! gets the same Windows endpoint ID back; the system input's endpoint is created if
+//! missing; and endpoints nothing wants (left by an earlier run) are destroyed.
 //!
 //! `Completed` doesn't mean the app moved: apps only switch when they open a new stream, and
 //! apps with their own device setting never do. The view says `Pending` until a session of
@@ -27,6 +30,7 @@ use crate::hub::ClientId;
 use crate::loops;
 use crate::state::{AppState, DriverStatus};
 use crate::watch::WinMsg;
+use sb_ring::control;
 use sb_shared::ui::{AppKey, DeviceKey, ErrorInfo, ErrorKind, Flow, RequestId, UiMessage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::Sender;
@@ -42,14 +46,14 @@ pub enum Started {
 
 #[derive(Debug)]
 enum Stage {
-    Enabling,
+    Creating,
     Pointing,
-    /// Undoing after a failed step: disabling the endpoint, then failing with `why`.
+    /// Undoing after a failed step: destroying the endpoint, then failing with `why`.
     Undoing {
         why: ErrorInfo,
     },
     Releasing,
-    Disabling,
+    Destroying,
 }
 
 #[derive(Debug)]
@@ -70,8 +74,10 @@ pub struct Routing {
     last_op: u64,
     /// Processes already pointed at their app's endpoint.
     pointed: BTreeSet<(AppKey, u32)>,
-    /// Endpoints being enabled again by `sync` (once each until the driver says so).
-    reenabling: BTreeSet<u32>,
+    /// Endpoints being created again by `sync` (once each until the driver says so).
+    recreating: BTreeSet<u32>,
+    /// Stray endpoints being destroyed by `sync` (once each until they're gone).
+    destroying: BTreeSet<u32>,
 }
 
 fn err(kind: ErrorKind, msg: impl Into<String>) -> ErrorInfo {
@@ -167,8 +173,8 @@ impl Routing {
                     });
                 }
                 _ => {
-                    o.stage = Stage::Disabling;
-                    self.disable(op, endpoint);
+                    o.stage = Stage::Destroying;
+                    self.destroy(op, endpoint);
                 }
             }
             self.ops.insert(op, o);
@@ -210,11 +216,14 @@ impl Routing {
                 _ => None,
             })
             .collect();
-        let render = || state.observed.endpoints.iter().filter(|(_, e)| e.flow == Flow::Render);
-        let Some(endpoint) = render().map(|(id, _)| *id).find(|id| !taken.contains(id)) else {
+        // A free slot: nothing wants it and the driver has nothing in it.
+        let slots = state.observed.driver_slots;
+        let Some(endpoint) =
+            (0..slots).find(|id| !taken.contains(id) && !state.observed.endpoints.contains_key(id))
+        else {
             return Started::Done(Err(err(
                 ErrorKind::Unavailable,
-                format!("all {} app endpoints are in use", render().count()),
+                format!("all {slots} app endpoints are in use"),
             )));
         };
         let mut trial = state.clone();
@@ -223,10 +232,10 @@ impl Routing {
         }
         let op = self.op_id();
         if let Some(driver) = &self.driver {
-            let _ = driver.send(DriverJob::SetEndpoint {
+            let _ = driver.send(DriverJob::Create {
                 op,
                 id: endpoint,
-                enabled: true,
+                kind: control::KIND_SPEAKER,
                 name: app_name,
             });
         }
@@ -238,7 +247,7 @@ impl Routing {
                 app,
                 outputs,
                 endpoint,
-                stage: Stage::Enabling,
+                stage: Stage::Creating,
             },
         );
         Started::Later
@@ -270,14 +279,9 @@ impl Routing {
         Ok(())
     }
 
-    fn disable(&self, op: u64, endpoint: u32) {
+    fn destroy(&self, op: u64, endpoint: u32) {
         if let Some(d) = &self.driver {
-            let _ = d.send(DriverJob::SetEndpoint {
-                op,
-                id: endpoint,
-                enabled: false,
-                name: String::new(),
-            });
+            let _ = d.send(DriverJob::Destroy { op, id: endpoint });
         }
     }
 
@@ -290,14 +294,14 @@ impl Routing {
     ) -> Option<(ClientId, UiMessage)> {
         let mut o = self.ops.remove(&op)?;
         match (&o.stage, result) {
-            (Stage::Enabling, Err(e)) => Some(Self::fail(
+            (Stage::Creating, Err(e)) => Some(Self::fail(
                 &o,
                 err(
                     ErrorKind::Unavailable,
-                    format!("couldn't enable app endpoint {}: {e}", o.endpoint),
+                    format!("couldn't create app endpoint {}: {e}", o.endpoint),
                 ),
             )),
-            (Stage::Enabling, Ok(())) => {
+            (Stage::Creating, Ok(())) => {
                 let device = state.observed.endpoints.get(&o.endpoint).and_then(|e| e.device.clone());
                 let pids = Self::pids(state, &o.app);
                 match (&self.windows, device) {
@@ -312,20 +316,21 @@ impl Routing {
                         self.ops.insert(op, o);
                         None
                     }
-                    // Not running (or no Windows side): pointed when its processes appear.
+                    // Not running, its Windows endpoint not built yet, or no Windows side:
+                    // pointed by `sync` once both are there.
                     _ => Some(self.finish_route(state, o)),
                 }
             }
             (Stage::Undoing { why }, result) => {
                 if let Err(e) = result {
-                    eprintln!("routing: couldn't disable endpoint {} again: {e}", o.endpoint);
+                    eprintln!("routing: couldn't destroy endpoint {} again: {e}", o.endpoint);
                 }
                 Some(Self::fail(&o, why.clone()))
             }
-            (Stage::Disabling, result) => {
+            (Stage::Destroying, result) => {
                 if let Err(e) = result {
-                    // The app is back on the default already; an idle enabled endpoint is harmless.
-                    eprintln!("routing: couldn't disable endpoint {}: {e}", o.endpoint);
+                    // The app is back on the default already; `sync` destroys the stray later.
+                    eprintln!("routing: couldn't destroy endpoint {}: {e}", o.endpoint);
                 }
                 state.desired.app_endpoints.remove(&o.app);
                 state.desired.app_routes.remove(&o.app);
@@ -361,13 +366,13 @@ impl Routing {
                     format!("Windows wouldn't send the app there: {e}"),
                 );
                 o.stage = Stage::Undoing { why };
-                self.disable(op, o.endpoint);
+                self.destroy(op, o.endpoint);
                 self.ops.insert(op, o);
                 None
             }
             (Stage::Releasing, Ok(())) => {
-                o.stage = Stage::Disabling;
-                self.disable(op, o.endpoint);
+                o.stage = Stage::Destroying;
+                self.destroy(op, o.endpoint);
                 self.ops.insert(op, o);
                 None
             }
@@ -390,7 +395,7 @@ impl Routing {
             Ok(()) => (o.client, UiMessage::Completed(o.id)),
             // Something changed meanwhile so that it loops now: undo the endpoint too.
             Err(why) => {
-                self.disable(0, o.endpoint);
+                self.destroy(0, o.endpoint);
                 Self::fail(&o, why)
             }
         }
@@ -435,20 +440,47 @@ impl Routing {
         if state.observed.driver == DriverStatus::Ready
             && let Some(d) = &self.driver
         {
-            self.reenabling
-                .retain(|id| state.observed.endpoints.get(id).is_some_and(|e| !e.enabled));
-            for (app, id) in &state.desired.app_endpoints {
-                let lost = state.observed.endpoints.get(id).is_some_and(|e| !e.enabled);
-                if lost && !busy.contains(app) && self.reenabling.insert(*id) {
-                    let _ = d.send(DriverJob::SetEndpoint {
+            // What should exist: each routed app's endpoint, and the system input's.
+            let mut wanted: BTreeMap<u32, String> = state
+                .desired
+                .app_endpoints
+                .iter()
+                .filter(|(app, _)| !busy.contains(app))
+                .map(|(app, id)| (*id, state.app_name(app).unwrap_or(&app.0).to_owned()))
+                .collect();
+            if let Some(sb_shared::ui::SystemInput::Endpoint(id)) = &state.desired.system_input {
+                wanted.entry(*id).or_insert_with(|| "Soundboard".to_owned());
+            }
+            let in_ops: BTreeSet<u32> = self.ops.values().map(|o| o.endpoint).collect();
+            let present = |id: &u32| state.observed.endpoints.contains_key(id);
+
+            // Lost ones (a driver restart): created again, once until the driver reports it.
+            self.recreating.retain(|id| !present(id));
+            for (id, name) in &wanted {
+                if !present(id) && !in_ops.contains(id) && self.recreating.insert(*id) {
+                    let _ = d.send(DriverJob::Create {
                         op: 0,
                         id: *id,
-                        enabled: true,
-                        name: state.app_name(app).unwrap_or(&app.0).to_owned(),
+                        kind: control::KIND_SPEAKER,
+                        name: name.clone(),
                     });
                 }
             }
+            // Strays (from an earlier run, or a failed undo): destroyed, once until gone.
+            self.destroying.retain(|id| present(id));
+            for id in state.observed.endpoints.keys() {
+                if !wanted.contains_key(id) && !in_ops.contains(id) && !self.has_route(state, *id) {
+                    if self.destroying.insert(*id) {
+                        let _ = d.send(DriverJob::Destroy { op: 0, id: *id });
+                    }
+                }
+            }
         }
+    }
+
+    /// Whether `id` is a routed app's endpoint (even one whose app is busy).
+    fn has_route(&self, state: &AppState, id: u32) -> bool {
+        state.desired.app_endpoints.values().any(|e| *e == id)
     }
 }
 
@@ -478,19 +510,22 @@ mod tests {
         AppKey(format!(r"C:\{name}.exe"))
     }
 
-    fn endpoint(id: u32, enabled: bool) -> Observation {
+    /// The driver reports endpoint `id` (`false`: gone). Its Windows device is given directly
+    /// (no instance path), as if Windows had built it already.
+    fn endpoint(id: u32, exists: bool) -> Observation {
         Observation::Endpoint {
             id,
-            state: Some(PoolEndpoint {
-                enabled,
+            state: exists.then(|| PoolEndpoint {
+                enabled: true,
                 flow: Flow::Render,
                 name: format!("Soundboard {id}"),
-                device: enabled.then(|| FakeDriver::windows_id(id, Flow::Render)),
+                device: Some(FakeDriver::windows_id(id, Flow::Render)),
+                instance: String::new(),
             }),
         }
     }
 
-    /// Speakers and headphones, Discord running (pid 7), Game not; three app endpoints.
+    /// Speakers and headphones, Discord running (pid 7), Game not; three endpoint slots.
     fn rig() -> Rig {
         let mut state = AppState::default();
         for d in ["speakers", "headphones"] {
@@ -510,9 +545,7 @@ mod tests {
         state.desired.known_apps.insert(app("game"), "Game".into());
         state.observe(Observation::Driver(DriverStatus::Ready));
         state.observe(Observation::AppRouting(true));
-        for id in 1..=3 {
-            state.observe(endpoint(id, false));
-        }
+        state.observe(Observation::DriverSlots(3));
         let (dtx, driver) = mpsc::channel();
         let (wtx, win) = mpsc::channel();
         let mut r = Routing::default();
@@ -527,13 +560,19 @@ mod tests {
             self.r.route_app(&mut self.state, 1, 42, app(a), outputs)
         }
 
-        /// The driver job sent, carried out on the pool (the worker's observation first).
+        /// The driver job sent, carried out (the worker's observation first): `(op, slot,
+        /// created)`, `created` false for a destroy.
         fn drive(&mut self) -> (u64, u32, bool) {
-            let DriverJob::SetEndpoint { op, id, enabled, .. } = self.driver.try_recv().expect("a driver job") else {
-                panic!("not a SetEndpoint")
+            let (op, id, created) = match self.driver.try_recv().expect("a driver job") {
+                DriverJob::Create { op, id, kind, .. } => {
+                    assert_eq!(kind, control::KIND_SPEAKER);
+                    (op, id, true)
+                }
+                DriverJob::Destroy { op, id } => (op, id, false),
+                DriverJob::Stop => panic!("Stop"),
             };
-            self.state.observe(endpoint(id, enabled));
-            (op, id, enabled)
+            self.state.observe(endpoint(id, created));
+            (op, id, created)
         }
 
         fn pointed(&mut self) -> (u64, Vec<u32>, Option<DeviceKey>) {
@@ -553,30 +592,30 @@ mod tests {
         let mut g = rig();
         assert_eq!(g.route("discord", &["headphones"]), Started::Later);
         assert!(g.state.desired.app_endpoints.is_empty(), "nothing committed yet");
-        let (op, id, enabled) = g.drive();
-        assert_eq!((id, enabled), (1, true));
+        let (op, id, created) = g.drive();
+        assert_eq!((id, created), (0, true));
         assert_eq!(g.r.driver_done(&mut g.state, op, Ok(())), None, "next step");
         let (op2, pids, device) = g.pointed();
         assert_eq!((op2, pids), (op, vec![7]));
-        assert_eq!(device, Some(FakeDriver::windows_id(1, Flow::Render)));
+        assert_eq!(device, Some(FakeDriver::windows_id(0, Flow::Render)));
         assert_eq!(
             g.r.win_done(&mut g.state, op, Ok(())),
             Some((1, UiMessage::Completed(42)))
         );
-        assert_eq!(g.state.desired.app_endpoints[&app("discord")], 1);
+        assert_eq!(g.state.desired.app_endpoints[&app("discord")], 0);
         // The graph reads the endpoint into the headphones.
         let c = compile(&g.state, &mut Continuity::default()).unwrap();
         assert!(
             c.graph
                 .nodes
                 .iter()
-                .any(|n| n.kind == NodeKind::VirtualSource { endpoint: 1 })
+                .any(|n| n.kind == NodeKind::VirtualSource { endpoint: 0 })
         );
         // Pending until Discord really plays through it.
         assert_eq!(g.status("discord"), Some(RouteStatus::Pending));
         g.state.observe(Observation::AppDevices {
             app: app("discord"),
-            devices: [FakeDriver::windows_id(1, Flow::Render)].into(),
+            devices: [FakeDriver::windows_id(0, Flow::Render)].into(),
         });
         assert_eq!(g.status("discord"), Some(RouteStatus::Active));
         // Sync knows pid 7 is done: nothing more is sent.
@@ -589,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn if_windows_refuses_the_endpoint_is_disabled_again_and_nothing_changes() {
+    fn if_windows_refuses_the_endpoint_is_destroyed_again_and_nothing_changes() {
         let mut g = rig();
         let before = g.state.desired.clone();
         g.route("discord", &["headphones"]);
@@ -597,8 +636,8 @@ mod tests {
         g.r.driver_done(&mut g.state, op, Ok(()));
         g.pointed();
         assert_eq!(g.r.win_done(&mut g.state, op, Err("access denied".into())), None);
-        let (op2, id, enabled) = g.drive();
-        assert_eq!((op2, id, enabled), (op, 1, false), "the compensation");
+        let (op2, id, created) = g.drive();
+        assert_eq!((op2, id, created), (op, 0, false), "the compensation");
         let Some((1, UiMessage::Failed(42, e))) = g.r.driver_done(&mut g.state, op, Ok(())) else {
             panic!("fails")
         };
@@ -611,7 +650,7 @@ mod tests {
     fn if_the_driver_refuses_nothing_else_happens() {
         let mut g = rig();
         g.route("discord", &["headphones"]);
-        let DriverJob::SetEndpoint { op, .. } = g.driver.try_recv().unwrap() else {
+        let DriverJob::Create { op, .. } = g.driver.try_recv().unwrap() else {
             unreachable!()
         };
         let Some((_, UiMessage::Failed(42, e))) = g.r.driver_done(&mut g.state, op, Err("pool locked".into())) else {
@@ -627,7 +666,7 @@ mod tests {
         let mut g = rig();
         g.route("game", &["speakers"]);
         let (op, id, _) = g.drive();
-        assert_eq!(id, 1);
+        assert_eq!(id, 0);
         assert_eq!(
             g.r.driver_done(&mut g.state, op, Ok(())),
             Some((1, UiMessage::Completed(42))),
@@ -641,14 +680,14 @@ mod tests {
             pid: 9,
         });
         g.r.sync(&g.state);
-        assert_eq!(g.pointed(), (0, vec![9], Some(FakeDriver::windows_id(1, Flow::Render))));
+        assert_eq!(g.pointed(), (0, vec![9], Some(FakeDriver::windows_id(0, Flow::Render))));
         g.r.sync(&g.state);
         assert!(g.win.try_recv().is_err(), "once per process");
         assert_eq!(g.status("game"), Some(RouteStatus::Pending));
     }
 
     #[test]
-    fn sending_an_app_back_points_it_back_disables_and_forgets() {
+    fn sending_an_app_back_points_it_back_destroys_and_forgets() {
         let mut g = rig();
         g.route("discord", &["headphones"]);
         let (op, ..) = g.drive();
@@ -660,8 +699,8 @@ mod tests {
         let (op, pids, device) = g.pointed();
         assert_eq!((pids, device), (vec![7], None));
         assert_eq!(g.r.win_done(&mut g.state, op, Ok(())), None);
-        let (op2, id, enabled) = g.drive();
-        assert_eq!((op2, id, enabled), (op, 1, false));
+        let (op2, id, created) = g.drive();
+        assert_eq!((op2, id, created), (op, 0, false));
         assert_eq!(
             g.r.driver_done(&mut g.state, op, Ok(())),
             Some((1, UiMessage::Completed(42)))
@@ -679,9 +718,9 @@ mod tests {
             panic!()
         };
         assert_eq!(e.kind, ErrorKind::Unavailable);
-        // The pool runs out: one endpoint reserved by the running op, two taken.
-        g.state.desired.app_endpoints.insert(app("x"), 2);
-        g.state.desired.app_endpoints.insert(app("y"), 3);
+        // The slots run out: one reserved by the running op, two taken.
+        g.state.desired.app_endpoints.insert(app("x"), 1);
+        g.state.desired.app_endpoints.insert(app("y"), 2);
         let Started::Done(Err(e)) = g.route("game", &["speakers"]) else {
             panic!()
         };
@@ -723,21 +762,74 @@ mod tests {
     }
 
     #[test]
-    fn an_endpoint_the_driver_lost_is_enabled_again_once() {
+    fn an_endpoint_the_driver_lost_is_created_again_once_in_its_slot() {
         let mut g = rig();
         g.route("discord", &["headphones"]);
         let (op, ..) = g.drive();
         g.r.driver_done(&mut g.state, op, Ok(()));
         g.pointed();
         g.r.win_done(&mut g.state, op, Ok(()));
-        // The driver restarted: its pool is all disabled.
-        g.state.observe(endpoint(1, false));
+        // The driver restarted: its endpoints are gone.
+        g.state.observe(endpoint(0, false));
         g.r.sync(&g.state);
-        let (op, id, enabled) = g.drive();
-        assert_eq!((op, id, enabled), (0, 1, true));
+        let (op, id, created) = g.drive();
+        assert_eq!((op, id, created), (0, 0, true), "the same slot: the same Windows endpoint");
         g.r.sync(&g.state);
         assert!(g.driver.try_recv().is_err(), "once");
         // Back, so Discord's processes are pointed again (pid 7 is still marked done).
         assert!(g.win.try_recv().is_err());
+    }
+
+    #[test]
+    fn strays_are_destroyed_and_the_system_input_endpoint_created() {
+        let mut g = rig();
+        // An endpoint nothing wants (an earlier run's): destroyed once.
+        g.state.observe(endpoint(2, true));
+        g.r.sync(&g.state);
+        assert_eq!(g.drive(), (0, 2, false));
+        g.r.sync(&g.state);
+        assert!(g.driver.try_recv().is_err(), "once");
+        // The system input's endpoint is created in its slot.
+        g.state.desired.system_input = Some(sb_shared::ui::SystemInput::Endpoint(1));
+        g.r.sync(&g.state);
+        let DriverJob::Create { id: 1, name, .. } = g.driver.try_recv().unwrap() else {
+            panic!("creates slot 1")
+        };
+        assert_eq!(name, "Soundboard");
+    }
+
+    #[test]
+    fn an_endpoint_is_linked_to_its_windows_device_by_instance_path() {
+        let mut g = rig();
+        let instance = FakeDriver::instance_id(0, control::KIND_SPEAKER);
+        g.state.observe(Observation::Endpoint {
+            id: 0,
+            state: Some(PoolEndpoint {
+                enabled: true,
+                flow: Flow::Render,
+                name: "Discord".into(),
+                device: None,
+                instance: instance.clone(),
+            }),
+        });
+        assert_eq!(g.state.observed.endpoints[&0].device, None, "Windows hasn't built it yet");
+        let win = FakeDriver::windows_id(0, Flow::Render);
+        // Its parent first, then the device: linked either way.
+        g.state.observe(Observation::DeviceParent {
+            key: win.clone(),
+            parent: Some(instance.to_lowercase()),
+        });
+        g.state.observe(Observation::DeviceAdded {
+            key: win.clone(),
+            info: DeviceInfo {
+                name: "Speakers (Discord)".into(),
+                flow: Flow::Render,
+            },
+        });
+        assert_eq!(g.state.observed.endpoints[&0].device, Some(win.clone()));
+        assert!(g.state.observed.loopbacks.contains_key(&win), "it loops back through the engine");
+        g.state.observe(Observation::DeviceRemoved { key: win.clone() });
+        assert_eq!(g.state.observed.endpoints[&0].device, None);
+        assert!(!g.state.observed.loopbacks.contains_key(&win));
     }
 }

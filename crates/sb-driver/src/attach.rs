@@ -14,7 +14,7 @@
 //! through here: DETACH, cancel (`CancelIoEx`, thread exit), the engine's handle closing
 //! (`EvtFileCleanup`), and the endpoint going away (`STATUS_DEVICE_REMOVED`).
 //!
-//! Locks: the [`TABLE`] lock, then a slot lock, never the reverse. The cancel routine only
+//! Locks: the pool's lock (`pool::POOL`), then a slot lock, never the reverse. The cancel routine only
 //! takes a slot lock.
 
 use core::{
@@ -36,8 +36,7 @@ use crate::circuit::Flow;
 use crate::endpoint::EndpointContext;
 use crate::wdf_context;
 
-/// How many endpoint IDs exist (`sb_ring::control::MAX_ENDPOINTS`). ID = slot until D7.
-pub const MAX_ENDPOINTS: usize = sb_ring::control::MAX_ENDPOINTS;
+pub use crate::pool::MAX_ENDPOINTS;
 
 /// `Direction` as the u32 user mode sent, validated.
 #[must_use]
@@ -275,57 +274,5 @@ pub fn detach_all(ep: &EndpointContext, status: NTSTATUS) {
         if let Some(request) = slot.take() {
             complete_held(request, status);
         }
-    }
-}
-
-/// The endpoint IDs the engine can name, to their child devices. ID = slot until D7.
-/// A child is registered right after it's created and unregistered in its cleanup callback,
-/// before its memory can go; lookups happen under the lock, so a registered child is alive.
-pub struct EndpointTable {
-    lock: UnsafeCell<KSPIN_LOCK>,
-    children: UnsafeCell<[WDFDEVICE; MAX_ENDPOINTS]>,
-}
-
-// SAFETY: every access to `children` holds `lock`.
-unsafe impl Sync for EndpointTable {}
-
-pub static TABLE: EndpointTable = EndpointTable {
-    lock: UnsafeCell::new(0),
-    children: UnsafeCell::new([null_mut(); MAX_ENDPOINTS]),
-};
-
-impl EndpointTable {
-    /// Run `f` on the table, under its spin lock (at DISPATCH_LEVEL meanwhile).
-    pub fn locked<R>(&self, f: impl FnOnce(&mut [WDFDEVICE; MAX_ENDPOINTS]) -> R) -> R {
-        // SAFETY: as in AttachSlot::locked; the static lives forever.
-        let irql = unsafe { KeAcquireSpinLockRaiseToDpc(self.lock.get()) };
-        // SAFETY: we hold the lock.
-        let r = f(unsafe { &mut *self.children.get() });
-        // SAFETY: acquired above, at `irql`.
-        unsafe { KeReleaseSpinLock(self.lock.get(), irql) };
-        r
-    }
-
-    /// Register `child` under `id`. `STATUS_DEVICE_BUSY` if the ID is taken.
-    pub fn register(&self, id: u32, child: WDFDEVICE) -> NTSTATUS {
-        self.locked(|c| match c.get_mut(id as usize) {
-            Some(e) if e.is_null() => {
-                *e = child;
-                STATUS_SUCCESS
-            }
-            Some(_) => STATUS_DEVICE_BUSY,
-            None => wdk_sys::STATUS_INVALID_PARAMETER,
-        })
-    }
-
-    /// Forget `child` (only if it's the one registered under `id`).
-    pub fn unregister(&self, id: u32, child: WDFDEVICE) {
-        self.locked(|c| {
-            if let Some(e) = c.get_mut(id as usize)
-                && *e == child
-            {
-                *e = null_mut();
-            }
-        });
     }
 }
